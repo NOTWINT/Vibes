@@ -1,14 +1,59 @@
-"""Opt-in Tony Stark Air-Gestures via lazy-imported cv2 + mediapipe (12 FPS)."""
+"""Opt-in Tony Stark Air-Gestures via lazy-imported cv2 + mediapipe.tasks HandLandmarker (12 FPS)."""
 
 from __future__ import annotations
 
 import logging
 import math
+from pathlib import Path
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
+import urllib.request
+
+from vibes.config import get_app_data_dir
 
 logger = logging.getLogger("vibes.vision.gestures")
+
+HAND_LANDMARKER_URL = (
+    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+    "hand_landmarker/float16/1/hand_landmarker.task"
+)
+
+
+def resolve_hand_landmarker_model_path() -> Path:
+    """Return D:\\AI_Models\\mediapipe\\hand_landmarker.task if D:\\AI_Models exists, else AppData/models."""
+    ai_models_root = Path(r"D:\AI_Models")
+    if ai_models_root.exists():
+        return ai_models_root / "mediapipe" / "hand_landmarker.task"
+    return get_app_data_dir() / "models" / "hand_landmarker.task"
+
+
+def ensure_hand_landmarker_model(
+    model_path: Path | None = None,
+    timeout_sec: float = 15.0,
+) -> Path | None:
+    """Ensure hand_landmarker.task exists locally; download once if missing, else return None gracefully."""
+    target = model_path or resolve_hand_landmarker_model_path()
+    if target.exists() and target.stat().st_size > 0:
+        return target
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        logger.info("Downloading MediaPipe HandLandmarker model to %s ...", target)
+        req = urllib.request.Request(HAND_LANDMARKER_URL, headers={"User-Agent": "Vibes/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = resp.read()
+        if not data:
+            logger.warning("Downloaded hand_landmarker.task was empty; Air-Gestures dormant.")
+            return None
+        tmp_path = target.with_suffix(".task.tmp")
+        tmp_path.write_bytes(data)
+        tmp_path.replace(target)
+        logger.info("Downloaded hand_landmarker.task (%d bytes).", len(data))
+        return target
+    except Exception as exc:
+        logger.warning("Could not download hand_landmarker.task (offline?): %s", exc)
+        return None
 
 
 def classify_hand_gesture(landmarks: list[tuple[float, float]]) -> dict:
@@ -39,7 +84,7 @@ def classify_hand_gesture(landmarks: list[tuple[float, float]]) -> dict:
 
 
 class AirGestureController:
-    """12 FPS webcam hand gesture recognizer with hold & swipe debounce."""
+    """12 FPS webcam hand gesture recognizer using MediaPipe Tasks HandLandmarker."""
 
     def __init__(
         self,
@@ -49,6 +94,9 @@ class AirGestureController:
         on_peace_hold: Callable[[], None] | None = None,
         on_error: Callable[[str], None] | None = None,
         can_capture_fn: Callable[[], bool] | None = None,
+        frame_provider: Callable[[], Any] | None = None,
+        model_path: Path | None = None,
+        camera_hub: Any = None,
     ) -> None:
         self.on_palm_hold = on_palm_hold
         self.on_pinch_drag = on_pinch_drag
@@ -56,6 +104,9 @@ class AirGestureController:
         self.on_peace_hold = on_peace_hold
         self.on_error = on_error
         self._can_capture_fn = can_capture_fn
+        self._frame_provider = frame_provider
+        self._model_path = model_path
+        self.camera_hub = camera_hub
 
         self._lock = threading.Lock()
         self._running = False
@@ -76,8 +127,10 @@ class AirGestureController:
     def dependencies_available() -> bool:
         try:
             import cv2  # type: ignore  # noqa: F401
-            import mediapipe  # type: ignore  # noqa: F401
-            return True
+            import mediapipe as mp  # type: ignore  # noqa: F401
+            from mediapipe.tasks.python import vision  # type: ignore  # noqa: F401
+
+            return hasattr(vision, "HandLandmarker")
         except ImportError:
             return False
 
@@ -149,6 +202,12 @@ class AirGestureController:
         try:
             import cv2  # type: ignore
             import mediapipe as mp  # type: ignore
+            from mediapipe.tasks.python import BaseOptions  # type: ignore
+            from mediapipe.tasks.python.vision import (  # type: ignore
+                HandLandmarker,
+                HandLandmarkerOptions,
+                RunningMode,
+            )
         except ImportError:
             msg = "Install opencv-python and mediapipe (`pip install opencv-python mediapipe`) for Air-Gestures."
             logger.warning(msg)
@@ -156,29 +215,70 @@ class AirGestureController:
                 self.on_error(msg)
             return False
 
+        model_file = ensure_hand_landmarker_model(self._model_path)
+        if model_file is None or not model_file.exists():
+            logger.info("Air-Gestures dormant: hand_landmarker.task unavailable.")
+            return False
+
+        if self.camera_hub is not None:
+            self.camera_hub.subscribe("air_gestures")
+
         self._stop_event.clear()
         self._running = True
 
         def _loop() -> None:
             cap = None
-            hands = None
+            landmarker = None
+            last_ts_ms = 0
             try:
-                cap = cv2.VideoCapture(0)
-                hands = mp.solutions.hands.Hands(
-                    max_num_hands=1,
-                    min_detection_confidence=0.6,
+                options = HandLandmarkerOptions(
+                    base_options=BaseOptions(model_asset_path=str(model_file)),
+                    running_mode=RunningMode.VIDEO,
+                    num_hands=1,
+                    min_hand_detection_confidence=0.6,
+                    min_hand_presence_confidence=0.6,
                     min_tracking_confidence=0.5,
                 )
+                landmarker = HandLandmarker.create_from_options(options)
+
                 while not self._stop_event.wait(1.0 / 12.0):
                     if self._can_capture_fn is not None and not self._can_capture_fn():
                         continue
-                    ok, frame = cap.read()
-                    if not ok or frame is None:
+
+                    frame = None
+                    if self.camera_hub is not None:
+                        frame = self.camera_hub.get_latest_frame()
+                    elif self._frame_provider is not None:
+                        frame = self._frame_provider()
+
+                    if frame is not None:
+                        if cap is not None:
+                            try:
+                                cap.release()
+                            except Exception:
+                                pass
+                            cap = None
+                    elif self.camera_hub is not None:
                         continue
+                    else:
+                        if cap is None:
+                            cap = cv2.VideoCapture(0)
+                        if not cap.isOpened():
+                            continue
+                        ok, frame = cap.read()
+                        if not ok or frame is None:
+                            continue
+
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    res = hands.process(rgb)
-                    if res.multi_hand_landmarks:
-                        lm = [(pt.x, pt.y) for pt in res.multi_hand_landmarks[0].landmark]
+                    ts_ms = int(time.monotonic() * 1000)
+                    if ts_ms <= last_ts_ms:
+                        ts_ms = last_ts_ms + 1
+                    last_ts_ms = ts_ms
+
+                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                    res = landmarker.detect_for_video(mp_image, ts_ms)
+                    if getattr(res, "hand_landmarks", None):
+                        lm = [(pt.x, pt.y) for pt in res.hand_landmarks[0]]
                         self.process_landmarks(lm)
             except Exception as exc:
                 logger.warning("AirGesture loop error: %s", exc)
@@ -186,9 +286,9 @@ class AirGestureController:
                     self.on_error(f"Air-Gestures error: {exc}")
             finally:
                 self._running = False
-                if hands is not None:
+                if landmarker is not None:
                     try:
-                        hands.close()
+                        landmarker.close()
                     except Exception:
                         pass
                 if cap is not None:
@@ -204,4 +304,5 @@ class AirGestureController:
     def stop(self) -> None:
         self._stop_event.set()
         self._running = False
-
+        if self.camera_hub is not None:
+            self.camera_hub.unsubscribe("air_gestures")

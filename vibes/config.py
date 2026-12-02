@@ -48,10 +48,14 @@ DEFAULT_CUSTOM_BOOKMARKS: dict[str, str] = {
 }
 
 
-def get_app_data_dir() -> Path:
-    appdata = os.environ.get("APPDATA")
-    base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
-    target = base / "Vibes"
+def get_app_data_dir(override_dir: str = "") -> Path:
+    raw = (override_dir or "").strip() or os.environ.get("VIBES_DATA_DIR", "").strip()
+    if raw:
+        target = Path(raw).expanduser()
+    else:
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        target = base / "Vibes"
     target.mkdir(parents=True, exist_ok=True)
     return target
 
@@ -87,12 +91,20 @@ def setup_logging(level: int = logging.INFO) -> None:
 class SttConfig(BaseModel):
     backend: Literal["local", "api"] = "local"
     local_backend: Literal["faster_whisper", "parakeet_onnx"] = "faster_whisper"
-    local_model: str = "base.en"
+    local_model: str = "small"
+    cpu_fallback_model: str = "small"
+    language: str = "auto"
+    cpu_threads: int = 6
     mic_conditioning: bool = True
     api_base_url: str = "https://api.groq.com/openai/v1"
     api_key: str = ""
     api_model: str = "whisper-large-v3-turbo"
     timeout_sec: float = 12.0
+    hybrid_fallback: bool = True
+    prompt_hint: str = (
+        "English, Hindi, and Hinglish desktop commands. Apps: Edge, Chrome, Spotify, YouTube, Discord, VS Code. "
+        "Hindi verbs: kholo, chalao, bajao, sunao, band karo, gaane. Music: Arijit Singh, Bekhayali, Kesariya, Kerosene."
+    )
 
 
 class LlmConfig(BaseModel):
@@ -103,6 +115,9 @@ class LlmConfig(BaseModel):
     openai_api_key: str = ""
     openai_model: str = "llama3.2"
     timeout_sec: float = 10.0
+    abliterated_fallback_enabled: bool = False
+    abliterated_fallback_url: str = "http://localhost:1234/v1"
+    abliterated_fallback_model: str = "qwen2.5-coder-3b-instruct-abliterated"
 
 
 class HandsFreeConfig(BaseModel):
@@ -113,6 +128,11 @@ class HandsFreeConfig(BaseModel):
     silence_timeout_sec: float = 1.2
     min_utterance_sec: float = 0.4
     max_utterance_sec: float = 20.0
+    post_wake_discard_ms: int = 250
+    initial_speech_wait_sec: float = 4.5
+    speech_confirm_ms: int = 180
+    trailing_silence_sec: float = 1.6
+    max_command_sec: float = 15.0
     follow_up_window_enabled: bool = True
     follow_up_window_sec: float = 6.0
 
@@ -129,7 +149,7 @@ class NotesConfig(BaseModel):
 
 
 class TtsConfig(BaseModel):
-    enabled: bool = False
+    enabled: bool = True
     engine: Literal["auto", "edge_neural", "kokoro", "local_api", "sapi"] = "auto"
     kokoro_voice: str = "af_bella"
     kokoro_blend: str = ""
@@ -150,7 +170,7 @@ class TarsDialsConfig(BaseModel):
 
 
 class PersonaConfig(BaseModel):
-    active_persona: Literal["karen", "edith", "jarvis", "homie", "minimal"] = "karen"
+    active_persona: Literal["karen", "edith", "jarvis", "homie", "minimal"] = "jarvis"
     banter_level: int = 2  # 0=Silent, 1=Subtle, 2=Witty, 3=Unfiltered/Roast
     dials: TarsDialsConfig = Field(default_factory=TarsDialsConfig)
 
@@ -205,6 +225,8 @@ class UiConfig(BaseModel):
     spotlight_opacity: float = 0.55
     island_hover_expand: bool = True
     island_file_shelf: bool = True
+    show_living_orb: bool = True
+    living_companion_enabled: bool = True
 
 
 class MusicDanceConfig(BaseModel):
@@ -218,6 +240,8 @@ class SuitSentryConfig(BaseModel):
     welcome_back_enabled: bool = True
     shoulder_surf_enabled: bool = True
     shoulder_surf_action: Literal["notify_only", "minimize_active", "next_desktop"] = "notify_only"
+    sentry_fps: float = 1.5
+    sentry_imgsz: int = 320
 
 
 class FileFinderConfig(BaseModel):
@@ -246,6 +270,11 @@ class BridgeConfig(BaseModel):
     port: int = 8765
     auth_token: str = Field(default_factory=lambda: secrets.token_hex(8))
     devices: list[HardwareDeviceConfig] = Field(default_factory=list)
+
+
+class AudioDuckConfig(BaseModel):
+    auto_duck_enabled: bool = True
+    duck_level: float = 0.22
 
 
 class SystemAudioConfig(BaseModel):
@@ -306,6 +335,8 @@ class SystemReliabilityConfig(BaseModel):
     ram_threshold_pct: float = 88.0
     heavy_apps: list[str] = Field(default_factory=lambda: ["resolve.exe", "lm studio.exe"])
     auto_rebind_audio: bool = True
+    data_dir: str = ""
+    low_disk_gb: float = 8.0
 
 
 class TimeStoneConfig(BaseModel):
@@ -316,6 +347,8 @@ class HotkeyConfig(BaseModel):
     push_to_talk: str = "tilde"
     mode_cycle: str = "ctrl+shift+v"
     abort_key: str = "esc"
+    snip_solve: str = "ctrl+shift+s"
+    command_palette: str = "ctrl+space"
     double_tap_ms: int = 320
 
 
@@ -323,6 +356,8 @@ class OverlayConfig(BaseModel):
     enabled: bool = True
     pill_x: int | None = None
     pill_y: int | None = None
+    holo_bridge_enabled: bool = True
+    holo_bridge_port: int = 8080
 
 
 class InjectionConfig(BaseModel):
@@ -409,6 +444,7 @@ class VibesConfig(BaseModel):
     file_finder: FileFinderConfig = Field(default_factory=FileFinderConfig)
     bridge: BridgeConfig = Field(default_factory=BridgeConfig)
     system_audio: SystemAudioConfig = Field(default_factory=SystemAudioConfig)
+    audio: AudioDuckConfig = Field(default_factory=AudioDuckConfig)
     knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
     rewind: RewindConfig = Field(default_factory=RewindConfig)
     gestures: GesturesConfig = Field(default_factory=GesturesConfig)
@@ -539,7 +575,7 @@ class VibesConfig(BaseModel):
         target = path or get_config_path()
         if target.exists():
             try:
-                raw = target.read_text(encoding="utf-8")
+                raw = target.read_text(encoding="utf-8-sig")
                 cfg = cls.model_validate_json(raw)
                 # Merge any missing default bookmarks without overwriting user-edited keys
                 for k, v in DEFAULT_CUSTOM_BOOKMARKS.items():

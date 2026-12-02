@@ -34,23 +34,34 @@ class LoadedSkill:
 class SkillRegistry:
     """Loads drop-in %APPDATA%\\Vibes\\skills\\*.py plugins and executes them safely."""
 
-    def __init__(self, skills_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        skills_dir: Path | None = None,
+        builtin_dirs: list[Path] | None = None,
+    ) -> None:
         self.skills_dir = skills_dir or get_skills_dir()
+        self.builtin_dirs = list(builtin_dirs or [])
         self._lock = threading.Lock()
         self._skills: list[LoadedSkill] = []
 
     def reload_skills(self) -> int:
         self.skills_dir.mkdir(parents=True, exist_ok=True)
         loaded: list[LoadedSkill] = []
-        for py_file in sorted(self.skills_dir.glob("*.py")):
-            if py_file.name.startswith("_"):
+        seen_names: set[str] = set()
+        scan_dirs = [self.skills_dir, *self.builtin_dirs]
+        for folder in scan_dirs:
+            if not folder.exists():
                 continue
-            try:
-                skill = self._load_file(py_file)
-                if skill is not None:
-                    loaded.append(skill)
-            except Exception as exc:
-                logger.warning("Failed to load skill %s: %s", py_file.name, exc)
+            for py_file in sorted(folder.glob("*.py")):
+                if py_file.name.startswith("_"):
+                    continue
+                try:
+                    skill = self._load_file(py_file)
+                    if skill is not None and skill.name not in seen_names:
+                        seen_names.add(skill.name)
+                        loaded.append(skill)
+                except Exception as exc:
+                    logger.warning("Failed to load skill %s: %s", py_file.name, exc)
 
         with self._lock:
             self._skills = loaded
@@ -68,19 +79,50 @@ class SkillRegistry:
 
         meta = getattr(module, "SKILL_META", None)
         run_fn = getattr(module, "run", None)
-        if not isinstance(meta, dict) or not callable(run_fn):
+        if not callable(run_fn):
             return None
 
-        raw_triggers = [str(t) for t in meta.get("triggers", []) if str(t).strip()]
-        compiled = [re.compile(t, re.IGNORECASE) for t in raw_triggers]
-        return LoadedSkill(
-            name=str(meta.get("name") or py_file.stem),
-            description=str(meta.get("description") or ""),
-            triggers=compiled,
-            raw_triggers=raw_triggers,
-            path=py_file,
-            run_fn=run_fn,
-        )
+        if isinstance(meta, dict):
+            raw_triggers = [str(t) for t in meta.get("triggers", []) if str(t).strip()]
+            compiled = [re.compile(t, re.IGNORECASE) for t in raw_triggers]
+            return LoadedSkill(
+                name=str(meta.get("name") or py_file.stem),
+                description=str(meta.get("description") or ""),
+                triggers=compiled,
+                raw_triggers=raw_triggers,
+                path=py_file,
+                run_fn=run_fn,
+            )
+
+        # GYAL_OS compatibility: support get_schema() + run(args, speak_func)
+        get_schema_fn = getattr(module, "get_schema", None)
+        if callable(get_schema_fn):
+            schema = get_schema_fn() or {}
+            func_info = schema.get("function", {}) if isinstance(schema, dict) else {}
+            skill_name = str(func_info.get("name") or py_file.stem)
+            desc = str(func_info.get("description") or "")
+            phrase = skill_name.replace("_", " ").strip()
+            raw_triggers = [rf"\b{re.escape(phrase)}\b"] if phrase else []
+            compiled = [re.compile(t, re.IGNORECASE) for t in raw_triggers]
+
+            def _gyal_adapter(query: str, context: dict[str, Any], _fn=run_fn) -> str:
+                spoken: list[str] = []
+                args = {"query": query, **(context or {})}
+                res = _fn(args, lambda msg: spoken.append(str(msg)))
+                if spoken:
+                    return " ".join(spoken)
+                return str(res or "")
+
+            return LoadedSkill(
+                name=skill_name,
+                description=desc,
+                triggers=compiled,
+                raw_triggers=raw_triggers,
+                path=py_file,
+                run_fn=_gyal_adapter,
+            )
+
+        return None
 
     def list_skills(self) -> list[LoadedSkill]:
         with self._lock:

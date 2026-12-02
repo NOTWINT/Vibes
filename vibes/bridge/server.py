@@ -12,18 +12,25 @@ from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import BaseModel
 
+from vibes.bridge.companion_sync import CompanionSyncManager
 from vibes.bridge.file_drop import HolocronDropManager
 
 logger = logging.getLogger("vibes.bridge.server")
 
 
 class CommandPayload(BaseModel):
-    command: str
+    command: str = ""
+    text: str = ""
+    speak_on_pc: bool = False
 
 
 class ClipboardPayload(BaseModel):
     text: str
     open_url: bool = False
+
+
+class NotesSyncPayload(BaseModel):
+    notes: list[dict[str, Any]] = []
 
 
 def get_lan_ip() -> str:
@@ -126,13 +133,16 @@ refresh(); setInterval(refresh, 4000);
 def create_bridge_app(
     auth_token: str,
     on_command: Callable[[str], Any] | None = None,
+    on_command_v2: Callable[[str, bool], dict[str, Any]] | None = None,
     on_clipboard: Callable[[str, bool], Any] | None = None,
     get_status: Callable[[], dict[str, Any]] | None = None,
     drop_manager: HolocronDropManager | None = None,
     on_file_uploaded: Callable[[Path], Any] | None = None,
+    sync_manager: CompanionSyncManager | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="Vibes Pocket Remote", version="8.0")
+    app = FastAPI(title="Vibes Pocket Remote", version="8.3")
     drops = drop_manager or HolocronDropManager()
+    sync = sync_manager or CompanionSyncManager()
 
     def _verify(token_q: str | None, x_token: str | None, authorization: str | None) -> None:
         supplied = token_q or x_token or ""
@@ -140,6 +150,7 @@ def create_bridge_app(
             supplied = authorization[7:].strip()
         if not auth_token or supplied != auth_token:
             raise HTTPException(status_code=401, detail="Invalid or missing Vibes bridge token")
+        sync.record_heartbeat()
 
     @app.get("/", response_class=HTMLResponse)
     def index():
@@ -152,9 +163,22 @@ def create_bridge_app(
         authorization: str | None = Header(default=None),
     ):
         _verify(token, x_vibes_token, authorization)
+        base = {
+            "version": "8.3",
+            "persona": "karen",
+            "cartridge": "default",
+            "proactive_speech_mode": "visual_only",
+            "active_window": "",
+            "battery_pct": None,
+            "c_drive_free_gb": 0.0,
+            "island_state": "IDLE",
+            "companion_connected": sync.is_connected(),
+        }
         if get_status:
-            return get_status()
-        return {"persona": "karen", "cpu_pct": 0, "ram_pct": 0, "now_playing": ""}
+            base.update(get_status())
+        base["version"] = "8.3"
+        base["companion_connected"] = sync.is_connected()
+        return base
 
     @app.post("/api/command")
     def command(
@@ -164,9 +188,22 @@ def create_bridge_app(
         authorization: str | None = Header(default=None),
     ):
         _verify(token, x_vibes_token, authorization)
+        cmd_text = (payload.text or payload.command or "").strip()
+        if on_command_v2:
+            res = on_command_v2(cmd_text, payload.speak_on_pc)
+            return {"ok": True, "command": cmd_text, "intent": res.get("intent", "ACTION"), "reply": res.get("reply", "")}
         if on_command:
-            on_command(payload.command)
-        return {"ok": True, "command": payload.command}
+            on_command(cmd_text)
+        return {"ok": True, "command": cmd_text, "intent": "ACTION", "reply": ""}
+
+    @app.get("/api/clipboard")
+    def get_clipboard(
+        token: str | None = Query(default=None),
+        x_vibes_token: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ):
+        _verify(token, x_vibes_token, authorization)
+        return {"ok": True, "text": sync.get_clipboard()}
 
     @app.post("/api/clipboard")
     def clipboard(
@@ -176,9 +213,33 @@ def create_bridge_app(
         authorization: str | None = Header(default=None),
     ):
         _verify(token, x_vibes_token, authorization)
+        ok, msg = sync.set_clipboard(payload.text)
+        if not ok:
+            raise HTTPException(status_code=413, detail=msg)
         if on_clipboard:
             on_clipboard(payload.text, payload.open_url)
         return {"ok": True, "open_url": payload.open_url}
+
+    @app.get("/api/notes/sync")
+    def get_notes_sync(
+        since: float = Query(default=0.0),
+        token: str | None = Query(default=None),
+        x_vibes_token: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ):
+        _verify(token, x_vibes_token, authorization)
+        return {"ok": True, "notes": sync.get_notes(since_ts=since)}
+
+    @app.post("/api/notes/sync")
+    def post_notes_sync(
+        payload: NotesSyncPayload,
+        token: str | None = Query(default=None),
+        x_vibes_token: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ):
+        _verify(token, x_vibes_token, authorization)
+        res = sync.merge_notes(payload.notes)
+        return {"ok": True, **res}
 
     @app.get("/api/drop/{drop_id}")
     def get_holocron_drop(drop_id: str):
@@ -214,18 +275,22 @@ class LanBridgeServer:
         port: int = 8765,
         auth_token: str = "",
         on_command: Callable[[str], Any] | None = None,
+        on_command_v2: Callable[[str, bool], dict[str, Any]] | None = None,
         on_clipboard: Callable[[str, bool], Any] | None = None,
         get_status: Callable[[], dict[str, Any]] | None = None,
         drop_manager: HolocronDropManager | None = None,
         on_file_uploaded: Callable[[Path], Any] | None = None,
+        sync_manager: CompanionSyncManager | None = None,
     ) -> None:
         self.port = int(port)
         self.auth_token = auth_token
         self.on_command = on_command
+        self.on_command_v2 = on_command_v2
         self.on_clipboard = on_clipboard
         self.get_status = get_status
         self.drop_manager = drop_manager or HolocronDropManager()
         self.on_file_uploaded = on_file_uploaded
+        self.sync_manager = sync_manager or CompanionSyncManager()
         self._server = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -246,10 +311,12 @@ class LanBridgeServer:
             app = create_bridge_app(
                 auth_token=self.auth_token,
                 on_command=self.on_command,
+                on_command_v2=self.on_command_v2,
                 on_clipboard=self.on_clipboard,
                 get_status=self.get_status,
                 drop_manager=self.drop_manager,
                 on_file_uploaded=self.on_file_uploaded,
+                sync_manager=self.sync_manager,
             )
             cfg = uvicorn.Config(app, host="0.0.0.0", port=self.port, log_level="warning")
             self._server = uvicorn.Server(cfg)

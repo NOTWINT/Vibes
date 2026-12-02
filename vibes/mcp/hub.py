@@ -128,9 +128,19 @@ class McpClientHub:
         loop = self._ensure_loop()
         fut = asyncio.run_coroutine_threadsafe(self._connect_all(configs), loop)
         try:
-            fut.result(timeout=self.connect_timeout + 3.0)
+            fut.result(timeout=self.connect_timeout + 6.0)
         except Exception as exc:
             logger.warning("MCP reload wait failed: %s", exc)
+            with self._lock:
+                for name, cfg in configs.items():
+                    if name not in self._servers:
+                        self._servers[name] = McpServerState(
+                            name=name,
+                            transport=str(cfg.get("transport", "stdio")).lower(),
+                            enabled=bool(cfg.get("enabled", True)),
+                            status="error",
+                            error=str(exc)[:140] or "connect timeout",
+                        )
         return self.list_servers()
 
     async def _close_sessions(self) -> None:

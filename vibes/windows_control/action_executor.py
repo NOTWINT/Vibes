@@ -118,10 +118,11 @@ class ActionExecutor:
         if t == ActionType.OPEN_URL:
             url = str(args.get("url", "")).strip()
             inprivate = bool(args.get("inprivate", False))
+            browser = str(args.get("browser", "") or self.preferred_browser).strip()
             if url:
                 ok = open_url_in_browser(
                     url,
-                    preferred_browser=self.preferred_browser,
+                    preferred_browser=browser,
                     inprivate=inprivate,
                 )
                 return ok, f"Opened {url[:48]}" if ok else f"Failed to open {url[:40]}"

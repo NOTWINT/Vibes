@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 from pathlib import Path
 from typing import Callable
 
 from vibes.skills.registry import SkillRegistry, get_skills_dir
+
+PLAYBOOK_PATH = Path(__file__).resolve().parent / "developer_playbook.json"
+
+
+def load_developer_playbook_rules() -> list[str]:
+    """Load GYAL developer playbook rules for skill synthesis and repair."""
+    if not PLAYBOOK_PATH.exists():
+        return []
+    try:
+        data = json.loads(PLAYBOOK_PATH.read_text(encoding="utf-8"))
+        return [str(r) for r in data.get("rules", []) if str(r).strip()]
+    except Exception:
+        return []
 
 SENSITIVE_MODULES = {"subprocess", "shutil", "winreg", "ctypes", "socket"}
 SENSITIVE_CALLS = {"eval", "exec", "remove", "unlink", "rmdir", "rmtree", "system", "Popen"}

@@ -7,13 +7,14 @@ import threading
 from typing import Callable
 
 import pyperclip
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QTimer, Signal
 
 
 class ClipboardHistoryManager(QObject):
     """Polls clipboard every 400ms on Qt main thread and stores last 25 unique clips."""
 
     MAX_CLIPS = 25
+    clip_added = Signal(str)
 
     def __init__(
         self,
@@ -78,6 +79,7 @@ class ClipboardHistoryManager(QObject):
             self._clips.insert(0, text)
             if len(self._clips) > self.MAX_CLIPS:
                 self._clips = self._clips[: self.MAX_CLIPS]
+        self.clip_added.emit(text)
 
     def add_clip(self, text: str) -> None:
         if not text or not text.strip():
@@ -89,6 +91,7 @@ class ClipboardHistoryManager(QObject):
             self._clips.insert(0, text)
             if len(self._clips) > self.MAX_CLIPS:
                 self._clips = self._clips[: self.MAX_CLIPS]
+        self.clip_added.emit(text)
 
     def get_clips(self, limit: int = 25) -> list[str]:
         with self._lock:

@@ -179,6 +179,16 @@ class FastPathRouter:
             if aliased and self._normalize(aliased) != norm:
                 norm = self._normalize(aliased)
 
+        # 0a00. Webcam / Physical World Vision Questions -> ASK_CAMERA
+        from vibes.vision.sentry import is_camera_vision_query  # noqa: PLC0415
+
+        if is_camera_vision_query(norm):
+            return RouterResult(
+                intent=RouterIntent.ASK_SCREEN,
+                actions=[ActionStep(type=ActionType.ASK_CAMERA, args={"question": transcript.strip()})],
+                source="fast_path",
+            )
+
         # 0a0. Direct On-Screen Visual Selection / Comparison Questions -> ASK_SCREEN (before SCREEN_REACT)
         if _VISUAL_CHOICE_RE.match(norm):
             return RouterResult(
@@ -863,6 +873,155 @@ class FastPathRouter:
                 source="fast_path",
             )
 
+        # 0a8. v8.3 Now Island, Snip-to-Solve, Live Captions, Window Magic, Bridge v2, Drive Guard & Git Backup
+        if norm in ("snip to solve", "snip this", "explain this region", "solve this on screen", "edith lens"):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.SNIP_TO_SOLVE)],
+                source="fast_path",
+            )
+        if norm in ("live captions on", "turn on subtitles", "captions on", "subtitles on"):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.LIVE_CAPTIONS_TOGGLE, args={"enabled": True})],
+                source="fast_path",
+            )
+        if norm in ("live captions off", "turn off subtitles", "captions off", "subtitles off"):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.LIVE_CAPTIONS_TOGGLE, args={"enabled": False})],
+                source="fast_path",
+            )
+        cap_sum_m = re.match(r"^summarize\s+(?:the\s+)?last\s+(\d+)\s+minutes?$", norm)
+        if cap_sum_m or norm in ("save lecture notes", "summarize captions"):
+            mins = float(cap_sum_m.group(1)) if cap_sum_m else 2.0
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.LIVE_CAPTIONS_SUMMARIZE, args={"minutes": mins, "save_notes": "lecture" in norm})],
+                source="fast_path",
+            )
+        if norm == "unmute all apps":
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.UNMUTE_ALL_APPS)],
+                source="fast_path",
+            )
+        if norm == "solo this app":
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.APP_SOLO, args={"app": ""})],
+                source="fast_path",
+            )
+        solo_m = re.match(r"^solo\s+(.+)$", norm)
+        if solo_m:
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.APP_SOLO, args={"app": solo_m.group(1).strip()})],
+                source="fast_path",
+            )
+        ghost_m = re.match(r"^(?:ghost\s+opacity|set\s+transparency)\s+(.+)$", norm)
+        if ghost_m:
+            pct = parse_spoken_number(ghost_m.group(1))
+            if pct is not None:
+                return RouterResult(
+                    intent=RouterIntent.ACTION,
+                    actions=[ActionStep(type=ActionType.WINDOW_OPACITY, args={"percent": pct})],
+                    source="fast_path",
+                )
+        if norm == "solid window":
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.WINDOW_OPACITY, args={"percent": 100})],
+                source="fast_path",
+            )
+        if norm == "sync clipboard to phone":
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.CLIPBOARD_SYNC_PHONE)],
+                source="fast_path",
+            )
+        if norm in ("check disk space", "disk space"):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.DISK_CHECK)],
+                source="fast_path",
+            )
+        if norm in ("clean temp files", "clean temp"):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.CLEAN_TEMP)],
+                source="fast_path",
+            )
+        if norm in ("backup vibes to github", "push vibes backup"):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.GIT_BACKUP)],
+                source="fast_path",
+            )
+        # 0a9. v8.4 Daily Suite: Command Palette, Focus Sprint, Meeting Mode, Sticky Region Pin
+        if norm in ("command palette", "open spotlight", "quick search"):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.COMMAND_PALETTE_OPEN)],
+                source="fast_path",
+            )
+        sprint_m = re.match(r"^focus\s+sprint(?:\s+(\d+)\s*(?:min|mins|minutes?)?)?$", norm)
+        if sprint_m:
+            mins = int(sprint_m.group(1)) if sprint_m.group(1) else 25
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.FOCUS_SPRINT_START, args={"minutes": mins})],
+                source="fast_path",
+            )
+        if norm in ("stop focus sprint", "end focus sprint", "cancel pomodoro", "stop pomodoro"):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.FOCUS_SPRINT_STOP)],
+                source="fast_path",
+            )
+        if norm in ("meeting mode", "start meeting mode", "call mode"):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.MEETING_MODE_START)],
+                source="fast_path",
+            )
+        if norm in ("end meeting", "stop meeting mode", "meeting over"):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.MEETING_MODE_END)],
+                source="fast_path",
+            )
+        if norm in ("pin this region", "pin screenshot", "sticky snip"):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.PIN_REGION)],
+                source="fast_path",
+            )
+        if norm in (
+            "shazam this",
+            "shazam",
+            "identify this song",
+            "find this song",
+            "hum to search",
+            "listen for song",
+            "recognize this song",
+        ):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.SONG_SEARCH, args={"query": ""})],
+                source="fast_path",
+            )
+        song_m = re.match(
+            r"^(?:search\s+song|find\s+(?:the\s+)?song(?:\s+that\s+goes)?|what\s+song\s+(?:goes|has\s+lyrics))\s+(.+)$",
+            norm,
+        )
+        if song_m:
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.SONG_SEARCH, args={"query": song_m.group(1).strip()})],
+                source="fast_path",
+            )
+
         # 0a2a. v5.0 Personas, Suit Protocols, Screen Watcher & HUD Styles
         persona_map = {
             "switch to karen": "karen",
@@ -1168,7 +1327,35 @@ class FastPathRouter:
 
         play_m = re.match(r"^(?:play\s+song|put\s+on|play)\s+(.+)$", norm)
         if play_m and norm != "play music":
-            q = re.sub(r"\s+on\s+youtube$", "", play_m.group(1).strip(), flags=re.IGNORECASE).strip()
+            q = re.sub(r"\s+(?:on|from)\s+(?:youtube|spotify)$", "", play_m.group(1).strip(), flags=re.IGNORECASE).strip()
+            if q:
+                return RouterResult(
+                    intent=RouterIntent.ACTION,
+                    actions=[ActionStep(type=ActionType.PLAY_MUSIC, args={"query": q})],
+                    source="fast_path",
+                )
+
+        # Typo-tolerant "live <song> on/from youtube|spotify" -> PLAY_MUSIC
+        live_play_m = re.match(r"^live\s+(.+?)\s+(?:on|from)\s+(youtube|spotify)$", norm)
+        if live_play_m:
+            q = live_play_m.group(1).strip()
+            if q:
+                return RouterResult(
+                    intent=RouterIntent.ACTION,
+                    actions=[ActionStep(type=ActionType.PLAY_MUSIC, args={"query": q})],
+                    source="fast_path",
+                )
+
+        # Hindi / Hinglish music & play intents
+        if norm in ("gaane bajao", "gaane sunao", "gaane sunne hain", "gaana bajao", "music chalao", "songs bajao"):
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[ActionStep(type=ActionType.PLAY_MUSIC, args={"query": "trending hindi songs"})],
+                source="fast_path",
+            )
+        hindi_play_m = re.match(r"^(.+?)\s+(?:bajao|sunao)$", norm)
+        if hindi_play_m:
+            q = hindi_play_m.group(1).strip()
             if q:
                 return RouterResult(
                     intent=RouterIntent.ACTION,
@@ -1379,7 +1566,16 @@ class FastPathRouter:
             if app_q != "volume":
                 return RouterResult(
                     intent=RouterIntent.ACTION,
-                    actions=[ActionStep(type=ActionType.APP_VOLUME, args={"app": app_q, "percent": 25})],
+                    actions=[ActionStep(type=ActionType.APP_VOLUME, args={"app": app_q, "delta": -15})],
+                    source="fast_path",
+                )
+        app_up_m = re.match(r"^turn up\s+(.+)$", norm)
+        if app_up_m:
+            app_q = app_up_m.group(1).strip()
+            if app_q != "volume":
+                return RouterResult(
+                    intent=RouterIntent.ACTION,
+                    actions=[ActionStep(type=ActionType.APP_VOLUME, args={"app": app_q, "delta": 15})],
                     source="fast_path",
                 )
         app_mute_m = re.match(r"^(mute|unmute)\s+(.+)$", norm)
@@ -1546,8 +1742,45 @@ class FastPathRouter:
                 source="fast_path",
             )
 
+        # 3b. Hinglish App + Site open ("edge mein youtube kholo", "chrome me github chalao")
+        app_site_m = re.match(
+            r"^(?P<app>.+?)\s+(?:mein|me|mai|par|मैं)\s+(?P<site>.+?)\s+(?:kholo|khol|chalao|open\s+karo|खोलो|ूंदो)\b.*$",
+            transcript.strip(),
+            flags=re.IGNORECASE,
+        )
+        if app_site_m:
+            raw_app = app_site_m.group("app").strip().lower()
+            raw_site = app_site_m.group("site").strip()
+            browser_map = {
+                "edge": "msedge.exe",
+                "microsoft edge": "msedge.exe",
+                "microsoft edge browser": "msedge.exe",
+                "chrome": "chrome.exe",
+                "google chrome": "chrome.exe",
+                "brave": "brave.exe",
+                "firefox": "firefox.exe",
+            }
+            browser_hint = browser_map.get(raw_app, raw_app)
+            merged_bm = {**DEFAULT_CUSTOM_BOOKMARKS, **(custom_bookmarks or {})}
+            resolver = site_resolver or SiteResolver(bookmarks=merged_bm)
+            fast_url, inprivate = resolver.resolve_fast(raw_site)
+            if not fast_url:
+                fast_url, inprivate = resolver.resolve_full(raw_site)
+            return RouterResult(
+                intent=RouterIntent.ACTION,
+                actions=[
+                    ActionStep(
+                        type=ActionType.OPEN_URL,
+                        args={"url": fast_url, "inprivate": inprivate, "browser": browser_hint},
+                    )
+                ],
+                source="fast_path",
+            )
+
         # 4. Open / launch app, quick folder, or website bookmark/domain via SiteResolver
         open_match = re.match(r"^(?:open|go to|launch|visit|load|take me to|start)\s+(.+)$", norm)
+        if not open_match:
+            open_match = re.match(r"^(.+?)\s+(?:kholo|khol|chalao|open\s+karo)$", norm)
         if open_match:
             app_name = open_match.group(1).strip()
             if app_name in QUICK_TARGETS:
@@ -1571,7 +1804,10 @@ class FastPathRouter:
 
             merged_bm = {**DEFAULT_CUSTOM_BOOKMARKS, **(custom_bookmarks or {})}
             resolver = site_resolver or SiteResolver(bookmarks=merged_bm)
-            fast_url, inprivate = resolver.resolve_fast(transcript)
+            site_query = re.sub(
+                r"\s+(?:kholo|khol|chalao|open\s+karo)$", "", transcript.strip(), flags=re.IGNORECASE
+            )
+            fast_url, inprivate = resolver.resolve_fast(site_query)
             if fast_url:
                 return RouterResult(
                     intent=RouterIntent.ACTION,
@@ -1580,7 +1816,7 @@ class FastPathRouter:
                 )
             # If user explicitly says "website" / "site" / "in private" / "dot com", resolve full URL
             if re.search(r"\b(?:website|site|homepage|in private|incognito|dot\s+(?:com|org|in|io|ai))\b", norm):
-                full_url, inprivate = resolver.resolve_full(transcript)
+                full_url, inprivate = resolver.resolve_full(site_query)
                 return RouterResult(
                     intent=RouterIntent.ACTION,
                     actions=[ActionStep(type=ActionType.OPEN_URL, args={"url": full_url, "inprivate": inprivate})],

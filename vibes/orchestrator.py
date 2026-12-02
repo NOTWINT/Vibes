@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import logging
+from pathlib import Path
 import threading
 import time
 
@@ -37,20 +38,27 @@ from vibes.actions.timers import TimerManager
 from vibes.actions.webhooks import fire_webhook
 from vibes.agent.desktop_agent import DesktopAgent
 from vibes.agent.web_agent import WebAgent
+from vibes.actions.focus_sprint import FocusSprintManager
+from vibes.actions.git_backup import execute_git_backup
+from vibes.actions.meeting_mode import MeetingModeController
 from vibes.agents.swarm import HousePartySwarm
 from vibes.audio.cues import AudioCuePlayer
+from vibes.audio.song_search import SongSearchEngine
 from vibes.audio.soundscape import SoundscapeEngine
 from vibes.audio.tts import OfflineTtsEngine, PERSONA_DEFAULT_VOICES
+from vibes.bridge.companion_sync import CompanionSyncManager
 from vibes.bridge.file_drop import HolocronDropManager
 from vibes.bridge.hardware import HardwareBridge
 from vibes.bridge.server import LanBridgeServer
 from vibes.config import VibesConfig
 from vibes.hotkeys.manager import HotkeyManager
+from vibes.knowledge.gyal_memory import GyalSemanticMemory
 from vibes.knowledge.rag_index import LocalKnowledgeBase
 from vibes.learning.episodic import EpisodicMemory
 from vibes.learning.evolution import SelfLearningEngine
 from vibes.learning.precog import PrecogEngine
 from vibes.mcp.hub import McpClientHub
+from vibes.overlay.holo_bridge import HoloBridgeServer, SystemAudioPeakMonitor
 from vibes.models import (
     ActionStep,
     ActionType,
@@ -68,6 +76,7 @@ from vibes.persona.council import MultiverseCouncil
 from vibes.persona.domain import DomainExpansionManager
 from vibes.persona.engine import PersonaEngine
 from vibes.persona.game_mode import GameModeController
+from vibes.persona.living_companion import LivingCompanionEngine
 from vibes.persona.privacy_playbook import GhostProtocolManager, execute_playbook
 from vibes.persona.protocols import SuitProtocols
 from vibes.persona.suit_sense import SuitSenseMonitor
@@ -79,13 +88,17 @@ from vibes.skills.macro_recorder import MacroRecorder, save_macro_with_gate
 from vibes.skills.registry import SkillRegistry
 from vibes.skills.repair import repair_failed_skill
 from vibes.skills.synthesizer import synthesize_and_save_with_gate
+from vibes.system.drive_guard import DriveGuard
 from vibes.system.profiler import LatencyProfiler
 from vibes.system.vram_guard import VramMemoryGuard
+from vibes.vision.camera_hub import CameraHub
 from vibes.vision.gestures import AirGestureController
 from vibes.vision.ocr_engine import NativeOcrEngine
 from vibes.vision.rewind import ScreenRewindManager
 from vibes.vision.screen_watcher import ScreenWatcher
 from vibes.vision.sentry import SuitSentry
+from vibes.vision.snip_solver import SnipSolver
+from vibes.voice.live_captions import LiveCaptionEngine
 from vibes.voice.mood_sensor import MoodSensor
 from vibes.voice.recorder import AudioHub, AudioRecorder
 from vibes.voice.stt_api import ApiWhisperEngine
@@ -96,6 +109,8 @@ from vibes.voice.system_audio import SystemAudioListener
 from vibes.voice.wake_word import HandsFreeListener
 from vibes.windows_control.action_executor import ActionExecutor
 from vibes.windows_control.app_launcher import AppLauncher
+from vibes.windows_control.app_mixer import AppAudioMixer
+from vibes.windows_control.clipboard_inspector import classify_clipboard_text
 from vibes.windows_control.context_inspector import ContextInspector
 from vibes.windows_control.media_monitor import MediaSessionMonitor, classify_dance_style
 from vibes.windows_control.process_ops import ProcessOpsManager, get_target_pid
@@ -104,8 +119,10 @@ from vibes.windows_control.system_controls import SystemControls
 from vibes.windows_control.text_injector import TextInjector
 from vibes.windows_control.window_magic import (
     center_window,
+    restore_all_opacity,
     set_window_opacity,
     set_window_topmost,
+    snap_window,
     split_windows,
     tile_top_windows,
 )
@@ -144,6 +161,7 @@ class VibesOrchestrator(QObject):
     instant_kill_changed = Signal(bool)
     persona_changed = Signal(str)
     tts_speaking_changed = Signal(bool)
+    mood_changed = Signal(str)
     radial_menu_requested = Signal()
     now_playing_changed = Signal(str, bool)   # title, is_playing
     dance_mode_changed = Signal(bool, str)    # active, style
@@ -163,11 +181,20 @@ class VibesOrchestrator(QObject):
     mind_palace_requested = Signal()
     domain_shockwave_requested = Signal(str)         # hex color
     island_banner_requested = Signal(str, str, str, str, int)  # title, subtitle, accent, icon, duration_ms
+    snip_requested = Signal()
+    live_captions_toggled = Signal(bool)
+    live_captions_updated = Signal(list)
+    answer_card_with_ocr_requested = Signal(str, str)  # markdown, ocr_text
+    command_palette_requested = Signal()
+    pin_region_requested = Signal()
+    clipboard_action_chip_requested = Signal(str, str, str)  # label, preview, action_cmd
 
     def __init__(self, config: VibesConfig) -> None:
         super().__init__()
         self.config = config
         self._cancel_event = threading.Event()
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_done = False
         self._pipeline_lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="VibesWorker")
         self._captured_context: WindowContext | None = None
@@ -200,23 +227,17 @@ class VibesOrchestrator(QObject):
             app_launcher=self.app_launcher,
             preferred_browser=config.web_agent.preferred_browser,
         )
-        self.skill_registry = SkillRegistry()
+        self.skill_registry = SkillRegistry(
+            builtin_dirs=[Path(__file__).resolve().parent / "skills" / "gyal_builtins"]
+        )
         self.learning_engine = SelfLearningEngine()
         self.episodic_memory = EpisodicMemory()
         self.precog_engine = PrecogEngine()
         self.cartridge_manager = CartridgeManager()
         self.mcp_hub = McpClientHub()
         self.knowledge_base = LocalKnowledgeBase()
-        self.smart_router = SmartRouter(
-            config=config,
-            app_launcher=self.app_launcher,
-            skill_registry=self.skill_registry,
-            learning_engine=self.learning_engine,
-            mcp_hub=self.mcp_hub,
-            cartridge_manager=self.cartridge_manager,
-        )
-        self.media_monitor = MediaSessionMonitor()
-        self.media_monitor.track_changed.connect(self._on_media_track_changed)
+        self.gyal_memory = GyalSemanticMemory(notes_vault=self.notes_vault)
+        self.camera_hub = CameraHub(fps=12.0)
         self.sentry = SuitSentry(
             enabled=config.sentry.enabled,
             welcome_back_enabled=config.sentry.welcome_back_enabled,
@@ -225,7 +246,31 @@ class VibesOrchestrator(QObject):
             on_welcome_back=self._emit_suit_reaction,
             on_shoulder_surf=self._on_shoulder_surf,
             on_error=lambda msg: self.toast_ready.emit(msg, 0.0),
+            sentry_fps=config.sentry.sentry_fps,
+            sentry_imgsz=config.sentry.sentry_imgsz,
+            camera_hub=self.camera_hub,
         )
+        self.smart_router = SmartRouter(
+            config=config,
+            app_launcher=self.app_launcher,
+            skill_registry=self.skill_registry,
+            learning_engine=self.learning_engine,
+            mcp_hub=self.mcp_hub,
+            cartridge_manager=self.cartridge_manager,
+            vision_context_provider=self.sentry.get_world_state_prompt,
+        )
+        self.holo_bridge = HoloBridgeServer(
+            port=config.overlay.holo_bridge_port,
+            on_command=self.execute_text_command,
+        )
+        self.living_companion = LivingCompanionEngine(
+            enabled=config.ui.living_companion_enabled,
+            on_bubble=self.speech_bubble_requested.emit,
+        )
+        self.audio_peak_monitor = SystemAudioPeakMonitor(on_music_state=self._on_audio_peak_state)
+        self.state_changed.connect(self._broadcast_holo_state)
+        self.media_monitor = MediaSessionMonitor()
+        self.media_monitor.track_changed.connect(self._on_media_track_changed)
         self.audio_hub = AudioHub()
         self.recorder = AudioRecorder(on_rms=self._on_rms, audio_hub=self.audio_hub)
         self.audio_cues = AudioCuePlayer(
@@ -239,17 +284,35 @@ class VibesOrchestrator(QObject):
         self.process_watcher = ProcessWatcher(on_notify=self._on_process_finished)
         self.hardware_bridge = HardwareBridge()
         self.drop_manager = HolocronDropManager()
+        self.app_mixer = AppAudioMixer()
+        self.companion_sync = CompanionSyncManager(
+            notes_vault=self.notes_vault,
+            clipboard_manager=self.clipboard_history,
+        )
         self.lan_bridge = LanBridgeServer(
             port=config.bridge.port,
             auth_token=config.bridge.auth_token,
             on_command=self.execute_text_command,
+            on_command_v2=self._on_bridge_command_v2,
             on_clipboard=self._on_bridge_clipboard,
             get_status=self._get_bridge_status,
             drop_manager=self.drop_manager,
             on_file_uploaded=lambda p: self.toast_ready.emit(f"Phone drop saved: {p.name}", 0.0),
+            sync_manager=self.companion_sync,
         )
         self.feature_catalog = FeatureCatalog()
         self.ocr_engine = NativeOcrEngine()
+        self.snip_solver = SnipSolver(ocr_engine=self.ocr_engine)
+        self.drive_guard = DriveGuard(
+            low_disk_gb=config.system.low_disk_gb,
+            on_low_disk=lambda gb: self.island_banner_requested.emit(
+                "Drive Guard",
+                f"Low C: Drive Space — {gb:.1f} GB free",
+                "#F59E0B",
+                "💾",
+                4500,
+            ),
+        )
         self.workspaces = WorkspaceSnapshotManager()
         self.macro_recorder = MacroRecorder()
         self.time_stone = TimeStoneGuard(folders=config.time_stone.folders)
@@ -288,6 +351,25 @@ class VibesOrchestrator(QObject):
             is_tts_speaking_fn=lambda: self.tts.is_speaking,
             on_error=lambda m: self.toast_ready.emit(m, 0.0),
         )
+        self.live_captions = LiveCaptionEngine(
+            system_audio_listener=self.system_audio,
+            on_caption_line=lambda _ln: self.live_captions_updated.emit(self.live_captions.recent_lines(2)),
+            cpu_threads=max(2, config.stt.cpu_threads // 2),
+        )
+        self.song_search = SongSearchEngine()
+        self.focus_sprint = FocusSprintManager(
+            notes_vault=self.notes_vault,
+            kick_guard=getattr(self, "kick_guard", None),
+            on_tick=self.timer_tick.emit,
+            on_complete=lambda m: self.island_banner_requested.emit("Focus Sprint", m, "#22C55E", "🎯", 4500),
+        )
+        self.meeting_mode = MeetingModeController(
+            config=self.config,
+            live_captions=self.live_captions,
+            app_mixer=self.app_mixer,
+            notes_vault=self.notes_vault,
+        )
+        self.clipboard_history.clip_added.connect(self._on_new_clipboard_text)
         self.obs_controller = ObsController(
             host=config.obs.host,
             port=config.obs.port,
@@ -316,7 +398,8 @@ class VibesOrchestrator(QObject):
             on_swipe=self._on_gesture_swipe,
             on_peace_hold=lambda: self.screen_watcher.react_now() if hasattr(self, "screen_watcher") else None,
             on_error=lambda m: self.toast_ready.emit(m, 0.0),
-            can_capture_fn=lambda: not self.sentry.is_running,
+            frame_provider=self.camera_hub.get_latest_frame,
+            camera_hub=self.camera_hub,
         )
         self.automations = AutomationEngine(
             get_rules_fn=lambda: list(self.config.automations),
@@ -376,15 +459,21 @@ class VibesOrchestrator(QObject):
             model_name=config.hands_free.wake_word_model,
             custom_model_path=config.hands_free.custom_model_path,
             threshold=config.hands_free.threshold,
-            silence_timeout_sec=config.hands_free.silence_timeout_sec,
+            silence_timeout_sec=config.hands_free.trailing_silence_sec,
             min_utterance_sec=config.hands_free.min_utterance_sec,
-            max_utterance_sec=config.hands_free.max_utterance_sec,
+            max_utterance_sec=config.hands_free.max_command_sec,
+            post_wake_discard_ms=config.hands_free.post_wake_discard_ms,
+            initial_speech_wait_sec=config.hands_free.initial_speech_wait_sec,
+            speech_confirm_ms=config.hands_free.speech_confirm_ms,
+            trailing_silence_sec=config.hands_free.trailing_silence_sec,
+            max_command_sec=config.hands_free.max_command_sec,
             follow_up_window_enabled=config.hands_free.follow_up_window_enabled,
             follow_up_window_sec=config.hands_free.follow_up_window_sec,
             on_wake=self._on_wake_triggered,
             on_rms=self._on_rms,
             on_utterance=self._on_hands_free_utterance,
             on_follow_up_expired=self._on_follow_up_expired,
+            on_no_speech=self._on_wake_no_speech,
             on_status=self.hands_free_status_changed.emit,
             on_barge_in=self.tts.stop,
         )
@@ -412,9 +501,38 @@ class VibesOrchestrator(QObject):
         merged = ", ".join(extra) + (", " + base if base else "")
         return merged[:190]
 
+    def _on_new_clipboard_text(self, text: str) -> None:
+        sugg = classify_clipboard_text(text)
+        if sugg is not None:
+            self.clipboard_action_chip_requested.emit(sugg.label, sugg.preview, sugg.action_cmd)
+
+    def poke_companion(self) -> str:
+        """React with a lively persona quip when the user clicks/pokes the Living Orb."""
+        reply = self.living_companion.handle_poke(self.config.persona.active_persona)
+        if self.config.tts.enabled:
+            self.tts.speak(reply, persona=self.config.persona.active_persona, event_type="explicit_reply")
+        return reply
+
+    def _broadcast_holo_state(self, state_str: str) -> None:
+        if hasattr(self, "holo_bridge"):
+            self.holo_bridge.broadcast(state_str)
+
+    def _on_audio_peak_state(self, is_playing: bool) -> None:
+        if self.config.music.dance_mode_enabled:
+            self.dance_mode_changed.emit(is_playing, "synth" if is_playing else "chill")
+            if hasattr(self, "holo_bridge"):
+                self.holo_bridge.broadcast("DANCE" if is_playing else "IDLE")
+
     def _on_tts_speaking(self, speaking: bool) -> None:
         self.hands_free.set_tts_speaking(speaking)
         self.tts_speaking_changed.emit(speaking)
+        if hasattr(self, "holo_bridge"):
+            self.holo_bridge.broadcast("SPEAKING" if speaking else "IDLE")
+        if self.config.audio.auto_duck_enabled:
+            if speaking:
+                self.app_mixer.duck_for_voice(self.config.audio.duck_level)
+            elif not self.recorder.is_recording and not self.hands_free.is_capturing:
+                self.app_mixer.restore_duck()
 
     def _on_process_finished(self, title: str, spoken_msg: str, _proc_name: str) -> None:
         self.soundscapes.play("process_done", persona=self.config.persona.active_persona)
@@ -438,15 +556,38 @@ class VibesOrchestrator(QObject):
         import psutil
 
         batt = psutil.sensors_battery()
-        batt_str = f"{int(batt.percent)}%" if batt else "AC"
+        batt_pct = int(batt.percent) if batt else None
+        batt_str = f"{batt_pct}%" if batt_pct is not None else "AC"
         np_info = self.media_monitor.get_now_playing() or {}
+        _, _, active_title = ContextInspector.get_foreground_metadata()
         return {
+            "version": "8.3",
             "persona": self.config.persona.active_persona,
+            "cartridge": self.config.active_cartridge,
+            "proactive_speech_mode": self.config.speech.proactive_speech_mode,
+            "active_window": active_title,
+            "battery_pct": batt_pct,
+            "battery": batt_str,
+            "c_drive_free_gb": self.drive_guard.get_free_gb(),
+            "island_state": "IDLE" if not self.hands_free.is_capturing else "LISTENING",
+            "companion_connected": self.companion_sync.is_connected(),
             "cpu_pct": int(psutil.cpu_percent(interval=0.05)),
             "ram_pct": int(psutil.virtual_memory().percent),
-            "battery": batt_str,
             "now_playing": np_info.get("title", ""),
         }
+
+    def _on_bridge_command_v2(self, text: str, speak_on_pc: bool = False) -> dict:
+        clean = (text or "").strip()
+        if not clean:
+            return {"intent": "NONE", "reply": ""}
+        res = self.fast_path.try_route(clean, mode=self.config.mode)
+        if res is not None:
+            ok, msg = self._execute_v2_actions(res.actions, WindowContext(), clean, had_screenshot=False)
+            if speak_on_pc and msg:
+                self.tts.speak(msg, persona=self.config.persona.active_persona, event_type="explicit_reply")
+            return {"intent": res.intent.value, "reply": msg or ("Done" if ok else "Failed")}
+        self.execute_text_command(clean)
+        return {"intent": "ACTION", "reply": f"Dispatched: {clean}"}
 
     def execute_text_command(self, text: str) -> None:
         """Route a remote or programmatic text command through FastPath/SmartRouter."""
@@ -455,28 +596,47 @@ class VibesOrchestrator(QObject):
             return
 
         def _worker() -> None:
+            self.state_changed.emit(PillState.THINKING.value)
             ctx = self.inspector.capture(include_tree=False)
             res = asyncio.run(self.smart_router.route(clean, self.config.mode, ctx))
+            if not res.actions and res.cleaned_text:
+                self.answer_card_requested.emit(res.cleaned_text)
+                if self.config.tts.enabled:
+                    self.tts.speak(res.cleaned_text, persona=self.config.persona.active_persona, event_type="explicit_reply")
+                self.state_changed.emit(PillState.IDLE.value)
+                return
+            self.state_changed.emit(PillState.EXECUTING.value)
             ok, summary = self._execute_v2_actions(res.actions, ctx, clean)
             if not summary.startswith("__METER__"):
                 self.toast_ready.emit(summary if ok else f"Failed: {summary}", 0.0)
+            self.state_changed.emit(PillState.IDLE.value)
 
         self._executor.submit(_worker)
 
+    def _build_local_whisper_engine(self) -> LocalWhisperEngine:
+        return LocalWhisperEngine(
+            model_name=self.config.stt.local_model,
+            language_mode=self.config.language_mode,
+            mic_conditioning=self.config.stt.mic_conditioning,
+            prompt_provider=self._build_stt_prompt,
+            cpu_fallback_model=self.config.stt.cpu_fallback_model,
+            cpu_threads=self.config.stt.cpu_threads,
+            language=self.config.stt.language,
+            prompt_hint=self.config.stt.prompt_hint,
+        )
+
     def _build_stt_engine(self) -> SpeechEngine:
+        self._fallback_local_stt: LocalWhisperEngine | None = None
         if self.config.stt.backend == "api":
             return ApiWhisperEngine(
                 base_url=self.config.stt.api_base_url,
                 api_key=self.config.stt.api_key,
                 model=self.config.stt.api_model,
                 timeout_sec=self.config.stt.timeout_sec,
+                language=self.config.stt.language,
+                prompt_hint=self.config.stt.prompt_hint,
             )
-        whisper_eng = LocalWhisperEngine(
-            model_name=self.config.stt.local_model,
-            language_mode=self.config.language_mode,
-            mic_conditioning=self.config.stt.mic_conditioning,
-            prompt_provider=self._build_stt_prompt,
-        )
+        whisper_eng = self._build_local_whisper_engine()
         if self.config.stt.local_backend == "parakeet_onnx":
             return ParakeetSttEngine(
                 mic_conditioning=self.config.stt.mic_conditioning,
@@ -485,11 +645,23 @@ class VibesOrchestrator(QObject):
             )
         return whisper_eng
 
+    def _transcribe_with_hybrid_fallback(self, audio, sample_rate: int = 16000) -> str:
+        try:
+            return self.stt_engine.transcribe(audio, sample_rate=sample_rate)
+        except Exception as exc:
+            if isinstance(self.stt_engine, ApiWhisperEngine) and self.config.stt.hybrid_fallback:
+                logger.warning("API STT failed (%s); falling back to LocalWhisperEngine.", exc)
+                if getattr(self, "_fallback_local_stt", None) is None:
+                    self._fallback_local_stt = self._build_local_whisper_engine()
+                return self._fallback_local_stt.transcribe(audio, sample_rate=sample_rate)
+            raise
+
     def startup(self) -> None:
         """Start hotkeys and preload STT + Start Menu app index + FileFinder + Skills in the background."""
         self.hotkeys.start()
         self.clipboard_history.start()
         self.media_monitor.start()
+        self.drive_guard.start()
         self._executor.submit(self.app_launcher.build_index)
         self._executor.submit(self.file_finder.build_index)
         self._executor.submit(self.skill_registry.reload_skills)
@@ -500,6 +672,10 @@ class VibesOrchestrator(QObject):
             self.screen_watcher.start()
         if self.config.sentry.enabled:
             self.sentry.start()
+        if self.config.overlay.holo_bridge_enabled:
+            self.holo_bridge.start()
+        if self.config.music.dance_mode_enabled:
+            self.audio_peak_monitor.start()
         if self.config.bridge.enabled:
             self.lan_bridge.start()
         if self.config.system_audio.enabled:
@@ -553,6 +729,9 @@ class VibesOrchestrator(QObject):
         return brief
 
     def _preload_stt(self) -> None:
+        if self.config.stt.backend == "api":
+            self.stt_status_changed.emit(self.stt_engine.status())
+            return
         self.stt_engine.preload()
         for _ in range(120):
             status = self.stt_engine.status()
@@ -562,11 +741,17 @@ class VibesOrchestrator(QObject):
             time.sleep(0.5)
 
     def shutdown(self) -> None:
+        with self._shutdown_lock:
+            if self._shutdown_done:
+                return
+            self._shutdown_done = True
         self.abort_all()
         self.suit_protocols.unmute_instant_kill_browsers(self.system_controls)
         self.spotlight_toggled.emit(False)
         self.process_watcher.stop_watching()
         self.lan_bridge.stop()
+        self.holo_bridge.stop()
+        self.audio_peak_monitor.stop()
         self.system_audio.stop()
         self.rewind_manager.stop()
         self.gestures.stop()
@@ -575,6 +760,13 @@ class VibesOrchestrator(QObject):
         self.time_stone.stop()
         self.death_note.stop()
         self.vram_guard.stop()
+        self.drive_guard.stop()
+        self.focus_sprint.stop()
+        if self.meeting_mode.is_active:
+            self.meeting_mode.end()
+        self.live_captions.stop()
+        self.app_mixer.restore_all()
+        restore_all_opacity()
         self.process_ops.resume_all_on_shutdown()
         if self.domain_manager.is_active:
             self.domain_manager.collapse(restore_theme=self.config.ui.theme)
@@ -584,6 +776,7 @@ class VibesOrchestrator(QObject):
         self.clipboard_history.stop()
         self.media_monitor.stop()
         self.sentry.stop()
+        self.camera_hub.stop()
         self.tts.stop()
         self.screen_watcher.stop()
         self.suit_sense.stop()
@@ -591,6 +784,12 @@ class VibesOrchestrator(QObject):
         self.audio_hub.close_all()
         self.web_agent.shutdown()
         self.hotkeys.stop()
+        self.smart_router.close()
+        if hasattr(self.stt_engine, "close"):
+            try:
+                self.stt_engine.close()
+            except Exception:
+                pass
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     def _speak_if_allowed(
@@ -642,6 +841,8 @@ class VibesOrchestrator(QObject):
         if self.config.music.dance_mode_enabled:
             style = classify_dance_style(title, artist)
             self.dance_mode_changed.emit(is_playing, style)
+            if hasattr(self, "holo_bridge"):
+                self.holo_bridge.broadcast("DANCE" if is_playing else "IDLE", {"style": style})
         else:
             self.dance_mode_changed.emit(False, "chill")
 
@@ -783,13 +984,15 @@ class VibesOrchestrator(QObject):
             self.suit_protocols.execute(val, self.system_controls, self.action_executor, preferred_browser=self.config.web_agent.preferred_browser)
 
     def _on_vram_pressure_enter(self, reason: str) -> None:
-        if isinstance(self.stt_engine, LocalWhisperEngine) and self.stt_engine._device == "cuda":
-            self.stt_engine._load_model(force_cpu=True)
+        if isinstance(self.stt_engine, LocalWhisperEngine):
+            self.stt_engine.shift_to_cpu_fallback()
         if self.screen_watcher.vision_enabled:
             self.screen_watcher.vision_cooldown_sec = max(self.screen_watcher.vision_cooldown_sec, 120.0)
-        self.toast_ready.emit(f"VRAM Guard ({reason}): shifted STT to CPU", 0.0)
+        self.toast_ready.emit(f"VRAM Guard ({reason}): shifted STT to CPU {self.config.stt.cpu_fallback_model}", 0.0)
 
     def _on_vram_pressure_exit(self) -> None:
+        if isinstance(self.stt_engine, LocalWhisperEngine):
+            self.stt_engine.restore_primary_device()
         self.screen_watcher.vision_cooldown_sec = self.config.screen_watch.vision_cooldown_sec
 
     def _answer_ask_screen(self, question: str, ctx: WindowContext) -> str:
@@ -840,10 +1043,13 @@ class VibesOrchestrator(QObject):
         return res.cleaned_text or "I couldn't analyze the screen right now."
 
     def apply_config(self, new_config: VibesConfig) -> None:
+        old_ptt_key = self.config.hotkeys.push_to_talk
         old_stt = (
             self.config.stt.backend,
             self.config.stt.local_backend,
             self.config.stt.local_model,
+            self.config.stt.cpu_fallback_model,
+            self.config.stt.language,
             self.config.stt.mic_conditioning,
             self.config.stt.api_base_url,
         )
@@ -851,6 +1057,8 @@ class VibesOrchestrator(QObject):
             new_config.stt.backend,
             new_config.stt.local_backend,
             new_config.stt.local_model,
+            new_config.stt.cpu_fallback_model,
+            new_config.stt.language,
             new_config.stt.mic_conditioning,
             new_config.stt.api_base_url,
         )
@@ -922,7 +1130,8 @@ class VibesOrchestrator(QObject):
             self.sentry.start()
         elif not new_config.sentry.enabled and self.sentry.is_running:
             self.sentry.stop()
-        self.hotkeys.set_ptt_key(new_config.hotkeys.push_to_talk)
+        if new_config.hotkeys.push_to_talk != old_ptt_key:
+            self.hotkeys.set_ptt_key(new_config.hotkeys.push_to_talk)
         self.hotkeys.double_tap_ms = new_config.hotkeys.double_tap_ms
         self.text_injector.clipboard_settle_ms = new_config.injection.clipboard_settle_ms
         self.text_injector.clipboard_restore_ms = new_config.injection.clipboard_restore_ms
@@ -942,6 +1151,8 @@ class VibesOrchestrator(QObject):
         if isinstance(self.stt_engine, LocalWhisperEngine):
             self.stt_engine.set_language_mode(new_config.language_mode)
         if old_stt != new_stt:
+            if isinstance(self.stt_engine, LocalWhisperEngine):
+                self.stt_engine.unload()
             self.stt_engine = self._build_stt_engine()
             self._executor.submit(self._preload_stt)
         self.mode_changed.emit(self.config.mode.value)
@@ -1039,19 +1250,99 @@ class VibesOrchestrator(QObject):
     def _on_wake_triggered(self) -> None:
         self._cancel_event.clear()
         self.tts.stop()
-        self.hands_free.mute_for(0.35)
+        if self.config.audio.auto_duck_enabled:
+            self.app_mixer.duck_for_voice(self.config.audio.duck_level)
+        self.hands_free.mute_for(0.25)
         self.audio_cues.play_start()
         self.state_changed.emit(PillState.LISTENING.value)
         self._executor.submit(self._capture_context_snapshot)
 
+    def _on_wake_no_speech(self) -> None:
+        self.app_mixer.restore_duck()
+        self.state_changed.emit(PillState.IDLE.value)
+
     def _on_hands_free_utterance(self, audio, was_follow_up: bool) -> None:
-        self.hands_free.mute_for(0.35)
+        self.hands_free.mute_for(0.25)
         self.audio_cues.play_stop()
         self.state_changed.emit(PillState.THINKING.value)
         self._executor.submit(self._run_pipeline, audio, True, was_follow_up)
 
     def _on_follow_up_expired(self) -> None:
+        self.app_mixer.restore_duck()
         self.state_changed.emit(PillState.IDLE.value)
+
+    def solve_snip_bytes(self, png_bytes: bytes, question: str = "") -> None:
+        def _run() -> None:
+            res = self.snip_solver.solve_image(
+                png_bytes=png_bytes,
+                question=question or "Explain or solve what is shown in this region clearly and step by step.",
+                local_vlm_url=self.config.screen_watch.local_vlm_url,
+                local_vlm_model=self.config.screen_watch.local_vlm_model,
+                smart_router=self.smart_router,
+            )
+            self.answer_card_with_ocr_requested.emit(res.answer, res.ocr_text)
+        self._executor.submit(_run)
+
+    def _run_song_search(self, query: str = "") -> None:
+        import numpy as np
+
+        if query:
+            matches = self.song_search.identify_from_lyrics_or_query(query, smart_router=self.smart_router)
+            transcript = query
+        else:
+            self.island_banner_requested.emit("Song Search", "Listening for music / lyrics...", "#38BDF8", "🎵", 4000)
+            audio = None
+            if self.system_audio.is_running:
+                sys_buf = self.system_audio.get_recent_audio(seconds=5.0)
+                if sys_buf is not None and sys_buf.size > 8000 and float(np.sqrt(np.mean(sys_buf ** 2))) >= 0.005:
+                    audio = sys_buf
+            if audio is None:
+                chunks: list[np.ndarray] = []
+                done_ev = threading.Event()
+
+                def _on_frame(mono: np.ndarray) -> None:
+                    chunks.append(mono.copy())
+                    if sum(c.size for c in chunks) >= 16000 * 4:
+                        done_ev.set()
+
+                self.audio_hub.subscribe("song_search", _on_frame)
+                done_ev.wait(timeout=4.5)
+                self.audio_hub.unsubscribe("song_search")
+                audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+
+            matches, transcript = self.song_search.identify_from_audio(
+                audio=audio,
+                sample_rate=16000,
+                stt_engine=self.stt_engine,
+                smart_router=self.smart_router,
+                media_monitor=self.media_monitor,
+            )
+
+        if not matches:
+            msg = f"Couldn't identify the song{f' (heard: {transcript})' if transcript else ''}."
+            self.island_banner_requested.emit("Song Search", "No match found", "#94A3B8", "🎵", 2800)
+            self.answer_card_requested.emit(msg)
+            return
+
+        top = matches[0]
+        self.island_banner_requested.emit(top.title, top.artist, "#38BDF8", "🎵", 4000)
+        md = "\n\n---\n\n".join(m.to_markdown() for m in matches[:3])
+        self.answer_card_requested.emit(md)
+        self.tts.speak(
+            f"That sounds like {top.title} by {top.artist}.",
+            persona=self.config.persona.active_persona,
+            event_type="explicit_reply",
+        )
+
+    def summarize_live_captions(self, minutes: float = 2.0, save_notes: bool = False) -> str:
+        summary = self.live_captions.summarize_recent(minutes=minutes, smart_router=self.smart_router)
+        if save_notes and summary:
+            try:
+                self.notes_vault.add_note(summary, tags=["live_captions"])
+            except Exception:
+                pass
+        self.answer_card_requested.emit(summary)
+        return summary
 
     def insert_text_from_card(self, text: str) -> None:
         """Called when user clicks 'Insert at Cursor' on AskScreenCard."""
@@ -1105,6 +1396,27 @@ class VibesOrchestrator(QObject):
             )
             return self.action_executor.execute_plan([click_step], context=ctx, cancel_event=self._cancel_event)
 
+        if first.type == ActionType.ASK_CAMERA:
+            question = str(first.args.get("question", "") or raw_transcript).strip()
+            frame_b64 = self.sentry.capture_latest_frame_b64()
+            if not frame_b64:
+                answer = "Camera feed unavailable. Make sure a webcam is connected and OpenCV is installed."
+            else:
+                vis_res = asyncio.run(
+                    self.smart_router.route(
+                        question,
+                        mode=VibesMode.NAVIGATE,
+                        context=ctx,
+                        screenshot_b64=frame_b64,
+                    )
+                )
+                answer = vis_res.cleaned_text or "I couldn't interpret the camera frame."
+            self._ask_card_open = True
+            self.smart_router.add_conversation_turn(raw_transcript, answer)
+            self.answer_card_requested.emit(answer)
+            self.tts.speak(answer)
+            return True, "Displayed Ask Camera answer"
+
         if first.type == ActionType.ASK_SCREEN:
             answer = str(first.args.get("answer", "")).strip() if had_screenshot else ""
             if not answer:
@@ -1150,20 +1462,142 @@ class VibesOrchestrator(QObject):
             return True, "Muted" if muted else "Unmuted"
 
         if first.type == ActionType.APP_VOLUME:
-            ok, app_name, pct = self.system_controls.set_app_volume(
-                str(first.args.get("app", "")), int(first.args.get("percent", 50))
-            )
-            if ok:
-                self.meter_ready.emit(app_name, pct, "#A855F7")
-                return True, f"__METER__{app_name} {pct}%"
-            return False, f"No active audio session for {app_name}"
+            app_q = str(first.args.get("app", ""))
+            if "delta" in first.args:
+                ok, msg = self.app_mixer.adjust_app_volume(app_q, int(first.args["delta"]))
+                return ok, msg
+            pct = int(first.args.get("percent", 50))
+            ok, msg = self.app_mixer.set_app_volume(app_q, pct)
+            if not ok:
+                ok, app_name, pct = self.system_controls.set_app_volume(app_q, pct)
+                if ok:
+                    self.meter_ready.emit(app_name, pct, "#A855F7")
+                    return True, f"__METER__{app_name} {pct}%"
+            else:
+                self.meter_ready.emit(app_q or "App", pct, "#A855F7")
+            return ok, msg
 
         if first.type == ActionType.APP_MUTE:
             muted = bool(first.args.get("muted", True))
-            ok, app_name = self.system_controls.set_app_mute(str(first.args.get("app", "")), muted)
-            if ok:
-                return True, f"{'Muted' if muted else 'Unmuted'} {app_name}"
-            return False, f"No active audio session for {app_name}"
+            app_q = str(first.args.get("app", ""))
+            ok, msg = self.app_mixer.set_app_mute(app_q, muted)
+            if not ok:
+                ok, app_name = self.system_controls.set_app_mute(app_q, muted)
+                if ok:
+                    return True, f"{'Muted' if muted else 'Unmuted'} {app_name}"
+            return ok, msg
+
+        if first.type == ActionType.APP_SOLO:
+            app_q = str(first.args.get("app", "")).strip() or ctx.process_name
+            return self.app_mixer.solo_app(app_q)
+
+        if first.type == ActionType.UNMUTE_ALL_APPS:
+            return self.app_mixer.unmute_all()
+
+        if first.type == ActionType.SNIP_TO_SOLVE:
+            self.snip_requested.emit()
+            return True, "Select region to solve"
+
+        if first.type == ActionType.LIVE_CAPTIONS_TOGGLE:
+            en = bool(first.args.get("enabled", True))
+            if en:
+                self.live_captions.start()
+            else:
+                self.live_captions.stop()
+            self.live_captions_toggled.emit(en)
+            self.island_banner_requested.emit(
+                "Live Captions",
+                "Babel Fish subtitles ON (CPU int8)" if en else "Live Captions OFF",
+                "#38BDF8",
+                "CC",
+                2600,
+            )
+            return True, f"Live Captions {'ON' if en else 'OFF'}"
+
+        if first.type == ActionType.LIVE_CAPTIONS_SUMMARIZE:
+            mins = float(first.args.get("minutes", 2.0))
+            save_n = bool(first.args.get("save_notes", False))
+            self._executor.submit(self.summarize_live_captions, mins, save_n)
+            return True, f"Summarizing last {mins:g} minute(s) of captions"
+
+        if first.type == ActionType.SNAP_WINDOW:
+            side = str(first.args.get("side", "center"))
+            ok, msg = snap_window(side, hwnd=ctx.hwnd)
+            self.island_banner_requested.emit("Window Magic", msg, "#38BDF8", "🪟", 2200)
+            return ok, msg
+
+        if first.type == ActionType.CLIPBOARD_SYNC_PHONE:
+            clip_txt = self.companion_sync.get_clipboard()
+            return True, f"Clipboard ready for phone ({len(clip_txt)} chars)"
+
+        if first.type == ActionType.DISK_CHECK:
+            gb, _ = self.drive_guard.check_now()
+            msg = f"C: Drive Free Space: {gb:.2f} GB"
+            self.island_banner_requested.emit("Drive Guard", msg, "#38BDF8", "💾", 3200)
+            return True, msg
+
+        if first.type == ActionType.CLEAN_TEMP:
+            removed, mb = self.drive_guard.clean_temp_files()
+            msg = f"Cleaned {removed} temp file(s) ({mb:.1f} MB freed)"
+            self.island_banner_requested.emit("Drive Guard", msg, "#22C55E", "🧹", 3200)
+            return True, msg
+
+        if first.type == ActionType.GIT_BACKUP:
+            from pathlib import Path
+
+            repo_dir = Path(__file__).resolve().parent.parent
+            if self._request_user_confirmation(
+                "Safe GitHub Backup",
+                f"Audit .gitignore/secrets and push '{repo_dir}' to origin/main?",
+            ):
+                ok, msg = execute_git_backup(repo_dir)
+                self.island_banner_requested.emit(
+                    "GitHub Backup",
+                    msg[:60],
+                    "#22C55E" if ok else "#EF4444",
+                    "☁",
+                    3600,
+                )
+                return ok, msg
+            return False, "GitHub backup cancelled."
+
+        if first.type == ActionType.COMMAND_PALETTE_OPEN:
+            self.command_palette_requested.emit()
+            return True, "Opened Command Palette"
+
+        if first.type == ActionType.FOCUS_SPRINT_START:
+            mins = int(first.args.get("minutes", 25))
+            msg = self.focus_sprint.start(minutes=mins)
+            self.island_banner_requested.emit("Focus Sprint", msg, "#22C55E", "🎯", 2800)
+            return True, msg
+
+        if first.type == ActionType.FOCUS_SPRINT_STOP:
+            msg = self.focus_sprint.stop(completed=False)
+            self.island_banner_requested.emit("Focus Sprint", msg, "#94A3B8", "🎯", 2400)
+            return True, msg
+
+        if first.type == ActionType.MEETING_MODE_START:
+            msg = self.meeting_mode.start()
+            self.live_captions_toggled.emit(True)
+            self.island_banner_requested.emit("Meeting Mode", "Captions ON • Media Ducked • Quiet", "#38BDF8", "🎙", 3200)
+            return True, msg
+
+        if first.type == ActionType.MEETING_MODE_END:
+            msg, note_body = self.meeting_mode.end(smart_router=self.smart_router)
+            self.live_captions_toggled.emit(False)
+            if note_body:
+                self.answer_card_requested.emit(note_body)
+            self.island_banner_requested.emit("Meeting Mode", "Saved summary to Notes", "#22C55E", "📝", 3200)
+            return True, msg
+
+        if first.type == ActionType.PIN_REGION:
+            self.pin_region_requested.emit()
+            return True, "Select region to pin"
+
+        if first.type == ActionType.SONG_SEARCH:
+            q = str(first.args.get("query", "")).strip()
+            self._executor.submit(self._run_song_search, q)
+            return True, ("Searching for song..." if q else "Listening for song...")
 
         if first.type == ActionType.BRIGHTNESS_SET:
             ok, pct, err = self.system_controls.set_brightness(
@@ -1718,7 +2152,7 @@ class VibesOrchestrator(QObject):
             audio = self.system_audio.get_recent_audio(seconds=secs)
             if audio.size < 16000:
                 return False, "No recent system audio buffered. Turn on System Audio Ears first."
-            transcript = self.stt_engine.transcribe(audio, sample_rate=16000).strip()
+            transcript = self._transcribe_with_hybrid_fallback(audio, sample_rate=16000).strip()
             if not transcript:
                 return True, "No clear speech detected in recent system audio."
             summary = asyncio.run(
@@ -2253,7 +2687,7 @@ class VibesOrchestrator(QObject):
 
             # 1. STT
             t_stt = time.perf_counter()
-            raw_transcript = self.stt_engine.transcribe(audio, sample_rate=16000)
+            raw_transcript = self._transcribe_with_hybrid_fallback(audio, sample_rate=16000)
             stt_ms = (time.perf_counter() - t_stt) * 1000.0
             logger.info('[PIPE] STT transcript="%s" (%.1fms)', raw_transcript, stt_ms)
             self.stt_status_changed.emit(self.stt_engine.status())
@@ -2329,6 +2763,13 @@ class VibesOrchestrator(QObject):
             action_ms = (time.perf_counter() - t_act) * 1000.0
             total_ms = (time.perf_counter() - t_total_start) * 1000.0
             logger.info("[PIPE] Executed action(s) / injected text: %s (%.1fms)", summary, action_ms)
+            logger.info(
+                "[PIPE] Total turn latency=%.1fms (stt=%.1fms, route=%.1fms, exec=%.1fms)",
+                total_ms,
+                stt_ms,
+                router_ms,
+                action_ms,
+            )
 
             if not (result.actions and result.actions[0].type == ActionType.CORRECTION_LEARN):
                 reflex_sug = self.learning_engine.record_turn(

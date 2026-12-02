@@ -129,12 +129,13 @@ class ControlCenterWindow(QMainWindow):
     _webhook_test_done = Signal(bool, str)
     _kokoro_dl_progress = Signal(str, int)
 
-    def __init__(self, config: VibesConfig) -> None:
+    def __init__(self, config: VibesConfig, skill_registry: SkillRegistry | None = None) -> None:
         super().__init__()
         self.config = config
+        self._skill_registry = skill_registry
         self._records: list[InvocationRecord] = []
 
-        self.setWindowTitle("Vibes v8.0 — Feature Atlas & Tactical Core")
+        self.setWindowTitle("Vibes v8.3 — Now Island & Daily-Driver Core")
         self.resize(1040, 720)
         self._apply_theme_qss(config.ui.theme)
 
@@ -1124,7 +1125,7 @@ class ControlCenterWindow(QMainWindow):
         sk_row = QHBoxLayout()
         self._lbl_skills_list = QLabel("Loading skills...")
         btn_reload_sk = QPushButton("Reload Skills")
-        btn_reload_sk.clicked.connect(self._refresh_skills_view)
+        btn_reload_sk.clicked.connect(lambda: self._refresh_skills_view(reload_disk=True))
         btn_open_sk = QPushButton("Open Skills Folder")
         btn_open_sk.clicked.connect(self._open_skills_folder)
         sk_row.addWidget(self._lbl_skills_list, 1)
@@ -1136,11 +1137,15 @@ class ControlCenterWindow(QMainWindow):
         scroll.setWidget(tab)
         return scroll
 
-    def _refresh_skills_view(self) -> None:
-        reg = SkillRegistry()
-        cnt = reg.reload_skills()
-        names = ", ".join(s.name for s in reg.list_skills()) or "none"
-        self._lbl_skills_list.setText(f"{cnt} skill(s): {names}")
+    def _refresh_skills_view(self, reload_disk: bool = False) -> None:
+        if self._skill_registry is None:
+            self._skill_registry = SkillRegistry()
+        reg = self._skill_registry
+        if reload_disk:
+            reg.reload_skills()
+        skills = reg.list_skills()
+        names = ", ".join(s.name for s in skills) or "none"
+        self._lbl_skills_list.setText(f"{len(skills)} skill(s): {names}")
 
     @staticmethod
     def _open_skills_folder() -> None:
@@ -1476,7 +1481,7 @@ class ControlCenterWindow(QMainWindow):
     def _refresh_language_warning(self) -> None:
         lang = self._cmb_lang_mode.currentData() if hasattr(self, "_cmb_lang_mode") else "english"
         backend = self._cmb_stt_backend.currentText() if hasattr(self, "_cmb_stt_backend") else "local"
-        model = self._cmb_local_model.currentText() if hasattr(self, "_cmb_local_model") else "base.en"
+        model = self._cmb_local_model.currentText() if hasattr(self, "_cmb_local_model") else "small"
         show_warn = (lang != "english") and (backend == "local") and model.endswith(".en")
         if hasattr(self, "_lbl_lang_warning"):
             self._lbl_lang_warning.setVisible(show_warn)

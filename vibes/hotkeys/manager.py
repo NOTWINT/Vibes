@@ -124,8 +124,11 @@ class HotkeyManager:
         self._mode_combo_fired = False
 
     def set_ptt_key(self, key_name: str) -> None:
+        normalized = normalize_ptt_name(key_name)
         with self._lock:
-            self._ptt_name = normalize_ptt_name(key_name)
+            if normalized == self._ptt_name:
+                return
+            self._ptt_name = normalized
             self._ptt_physical_down = False
             self._ptt_active = False
             self._hands_free_locked = False

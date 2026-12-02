@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
 import time
+import weakref
 
 import httpx
 
@@ -50,6 +52,24 @@ def is_ask_screen_trigger(transcript: str) -> bool:
     return bool(ASK_SCREEN_TRIGGER_RE.search(transcript or ""))
 
 
+REFUSAL_PATTERNS = [
+    r"cannot fulfill this request",
+    r"against (?:my|the) safety (?:guidelines|policies)",
+    r"as an ai (?:language model|assistant),? i (?:cannot|am not able)",
+    r"unable to (?:assist|help) with this request",
+    r"offensive or inappropriate",
+    r"i am unable to provide",
+    r"violates safety guidelines",
+]
+
+
+def is_refusal_response(text: str) -> bool:
+    """Detect corporate RLHF refusal templates in LLM output (ported from GYAL_OS)."""
+    if not text:
+        return False
+    return any(re.search(pattern, text, re.IGNORECASE) for pattern in REFUSAL_PATTERNS)
+
+
 def extract_json_object(raw_text: str) -> dict:
     """Strip optional markdown code fences and parse JSON dict."""
     cleaned = raw_text.strip()
@@ -72,6 +92,7 @@ class SmartRouter:
         learning_engine=None,
         mcp_hub=None,
         cartridge_manager=None,
+        vision_context_provider=None,
     ) -> None:
         self.config = config
         self.fast_path = FastPathRouter()
@@ -81,7 +102,45 @@ class SmartRouter:
         self.learning_engine = learning_engine
         self.mcp_hub = mcp_hub
         self.cartridge_manager = cartridge_manager
+        self.vision_context_provider = vision_context_provider
         self._conversation_turns: list[tuple[float, str, str]] = []
+        self._loop_clients: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+    def _get_async_client(self) -> httpx.AsyncClient | None:
+        """Return a loop-local persistent httpx.AsyncClient for TLS connection pooling."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        client = self._loop_clients.get(loop)
+        if client is None or getattr(client, "is_closed", False):
+            client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            )
+            self._loop_clients[loop] = client
+        return client
+
+    async def _post_json(
+        self, url: str, timeout: httpx.Timeout, headers: dict | None = None, json_body: dict | None = None
+    ) -> httpx.Response:
+        client = self._get_async_client()
+        if client is not None and hasattr(client, "post") and not hasattr(client, "__aenter__"):
+            # Fallback if mocked
+            return await client.post(url, headers=headers, json=json_body, timeout=timeout)
+        if client is not None and httpx.AsyncClient is type(client):
+            return await client.post(url, headers=headers, json=json_body, timeout=timeout)
+        async with httpx.AsyncClient(timeout=timeout) as temp_client:
+            return await temp_client.post(url, headers=headers, json=json_body)
+
+    def close(self) -> None:
+        """Close any cached HTTP clients on shutdown."""
+        for loop, client in list(self._loop_clients.items()):
+            try:
+                if not getattr(client, "is_closed", False) and not loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(client.aclose(), loop)
+            except Exception:
+                pass
+        self._loop_clients.clear()
 
     def clear_conversation(self) -> None:
         self._conversation_turns.clear()
@@ -120,7 +179,10 @@ class SmartRouter:
                 "- LANGUAGE MODE (hinglish_to_english): The speaker may speak Hindi or Hinglish. "
                 "Translate and polish the meaning into crisp, fluent English.\n"
             )
-        return ""
+        return (
+            "- MULTILINGUAL MIRRORING: If the user speaks in Hindi or Hinglish, understand it naturally "
+            "and reply in concise, natural Hinglish (matching your active persona) unless the user asks for pure English.\n"
+        )
 
     def _build_system_prompt(self, tone: str) -> str:
         from vibes.persona.tars_dials import format_dial_directives
@@ -187,6 +249,13 @@ class SmartRouter:
         recent = self.get_recent_turns()
         if recent:
             payload["conversation_history"] = recent
+        if callable(self.vision_context_provider):
+            try:
+                vis_ctx = self.vision_context_provider()
+                if vis_ctx:
+                    payload["live_vision_context"] = vis_ctx
+            except Exception:
+                pass
         return json.dumps(payload, ensure_ascii=False)
 
     async def route(
@@ -235,8 +304,38 @@ class SmartRouter:
                     transcript, mode, context, tone, selected_text=selected_text, screenshot_b64=screenshot_b64
                 )
 
+            if self.config.llm.abliterated_fallback_enabled and is_refusal_response(raw_json):
+                logger.info("Refusal detected from primary LLM; rerouting to abliterated fallback model.")
+                raw_json = await self._call_openai_compatible(
+                    transcript,
+                    mode,
+                    context,
+                    tone,
+                    selected_text=selected_text,
+                    screenshot_b64=screenshot_b64,
+                    base_url_override=self.config.llm.abliterated_fallback_url,
+                    model_override=self.config.llm.abliterated_fallback_model,
+                )
+
             parsed = extract_json_object(raw_json)
             result = RouterResult.model_validate(parsed)
+            if (
+                self.config.llm.abliterated_fallback_enabled
+                and not result.actions
+                and is_refusal_response(result.cleaned_text)
+            ):
+                logger.info("Refusal detected in RouterResult.cleaned_text; rerouting to abliterated fallback.")
+                raw_json = await self._call_openai_compatible(
+                    transcript,
+                    mode,
+                    context,
+                    tone,
+                    selected_text=selected_text,
+                    screenshot_b64=screenshot_b64,
+                    base_url_override=self.config.llm.abliterated_fallback_url,
+                    model_override=self.config.llm.abliterated_fallback_model,
+                )
+                result = RouterResult.model_validate(extract_json_object(raw_json))
             result.source = "smart"
 
             if result.cleaned_text:
@@ -370,10 +469,9 @@ class SmartRouter:
         for attempt in range(2):
             t0 = time.perf_counter()
             try:
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    resp = await client.post(url, json=body)
-                    resp.raise_for_status()
-                    data = resp.json()
+                resp = await self._post_json(url, timeout=timeout, json_body=body)
+                resp.raise_for_status()
+                data = resp.json()
                 break
             except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -401,8 +499,10 @@ class SmartRouter:
         tone: str,
         selected_text: str | None = None,
         screenshot_b64: str | None = None,
+        base_url_override: str | None = None,
+        model_override: str | None = None,
     ) -> str:
-        base_url = self.config.llm.openai_base_url.rstrip("/")
+        base_url = (base_url_override or self.config.llm.openai_base_url).rstrip("/")
         api_key = (
             self.config.llm.openai_api_key
             or os.environ.get("OPENAI_API_KEY", "")
@@ -422,7 +522,7 @@ class SmartRouter:
             user_content = user_text
 
         body = {
-            "model": self.config.llm.openai_model,
+            "model": model_override or self.config.llm.openai_model,
             "temperature": 0.1,
             "messages": [
                 {"role": "system", "content": self._build_system_prompt(tone)},
@@ -435,13 +535,12 @@ class SmartRouter:
         for attempt in range(2):
             t0 = time.perf_counter()
             try:
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    resp = await client.post(url, headers=headers, json=body)
-                    if resp.status_code == 400:
-                        body.pop("response_format", None)
-                        resp = await client.post(url, headers=headers, json=body)
-                    resp.raise_for_status()
-                    data = resp.json()
+                resp = await self._post_json(url, timeout=timeout, headers=headers, json_body=body)
+                if resp.status_code == 400:
+                    body.pop("response_format", None)
+                    resp = await self._post_json(url, timeout=timeout, headers=headers, json_body=body)
+                resp.raise_for_status()
+                data = resp.json()
                 break
             except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -622,12 +721,17 @@ class SmartRouter:
 
     async def synthesize_skill(self, description: str) -> str:
         """Generate a clean Python skill plugin conforming to SKILL_META + run(query, context)."""
+        from vibes.skills.synthesizer import load_developer_playbook_rules  # noqa: PLC0415
+
+        rules = load_developer_playbook_rules()
+        rules_block = ("\nPLAYBOOK RULES:\n" + "\n".join(f"- {r}" for r in rules)) if rules else ""
         sys_prompt = (
             "Generate a self-contained Python skill module for Vibes. Return ONLY JSON: {\"code\": \"...\"}.\n"
             "Contract:\n"
             "SKILL_META = {\"name\": \"...\", \"description\": \"...\", \"triggers\": [r\"...\"]}\n"
             "def run(query: str, context: dict) -> str:\n"
             "Keep it concise, safe, and return a short string result."
+            f"{rules_block}"
         )
         parsed = await self._call_llm_json(sys_prompt, json.dumps({"description": description}))
         return str(parsed.get("code", "")).strip()
@@ -636,9 +740,14 @@ class SmartRouter:
         self, skill_name: str, source_code: str, traceback_str: str, query: str
     ) -> str:
         """Repair a failing Python skill module and return patched code."""
+        from vibes.skills.synthesizer import load_developer_playbook_rules  # noqa: PLC0415
+
+        rules = load_developer_playbook_rules()
+        rules_block = ("\nPLAYBOOK RULES:\n" + "\n".join(f"- {r}" for r in rules)) if rules else ""
         sys_prompt = (
             "You are repairing a failing Vibes Python skill. Return ONLY JSON: {\"code\": \"...\"}.\n"
             "Preserve SKILL_META and def run(query: str, context: dict) -> str. Fix the exception cleanly."
+            f"{rules_block}"
         )
         payload = json.dumps(
             {

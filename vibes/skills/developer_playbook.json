@@ -1,0 +1,10 @@
+{
+  "rules": [
+    "Target OS is Windows. ALWAYS use pure Python standard or cross-platform libraries (like psutil, urllib, json, secrets) instead of Linux CLI tools (pwgen, upower, bash, curl).",
+    "IMPORTS: Explicitly import every module used at the top of the file (e.g., import time, import json, import os).",
+    "HARDWARE & STATS: Always use psutil. For disk storage on Windows, iterate through psutil.disk_partitions() to calculate true drive size across all partitions.",
+    "WEB SCRAPING: Do not scrape google.com directly (triggers JS anti-bot blocks). Use DuckDuckGo HTML (https://html.duckduckgo.com/html/?q=...) or wikipedia.",
+    "HTML SANITIZATION: Always parse web results with BeautifulSoup (bs4) using .get_text(). Never pass raw HTML or JS scripts to speak_func.",
+    "DEFENSIVE PARSING: Always extract arguments in run() defensively with fallbacks and explicit type casting (e.g., int(args.get('param', default)))."
+  ]
+}
