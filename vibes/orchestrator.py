@@ -825,6 +825,8 @@ class VibesOrchestrator(QObject):
         if local_ans:
             return local_ans
 
+        logger.info("[ASK_SCREEN] route=cloud_fallback (local VLM unconfigured or unreachable)")
+
         # Fallback to SmartRouter cloud vision with OCR-grounded prompt
         grounded_q = ScreenWatcher.build_visual_qa_prompt(
             question=question,
@@ -1062,6 +1064,7 @@ class VibesOrchestrator(QObject):
         actions: list[ActionStep],
         ctx: WindowContext,
         raw_transcript: str,
+        had_screenshot: bool = False,
     ) -> tuple[bool, str]:
         if not actions:
             return True, "No actions"
@@ -1103,7 +1106,7 @@ class VibesOrchestrator(QObject):
             return self.action_executor.execute_plan([click_step], context=ctx, cancel_event=self._cancel_event)
 
         if first.type == ActionType.ASK_SCREEN:
-            answer = str(first.args.get("answer", "")).strip()
+            answer = str(first.args.get("answer", "")).strip() if had_screenshot else ""
             if not answer:
                 question = str(first.args.get("question", "") or raw_transcript).strip()
                 answer = self._answer_ask_screen(question, ctx)
@@ -2317,7 +2320,12 @@ class VibesOrchestrator(QObject):
             # 4. Execute actions
             self.state_changed.emit(PillState.EXECUTING.value)
             t_act = time.perf_counter()
-            ok, summary = self._execute_v2_actions(result.actions, ctx, raw_transcript)
+            ok, summary = self._execute_v2_actions(
+                result.actions,
+                ctx,
+                raw_transcript,
+                had_screenshot=bool(screenshot_b64),
+            )
             action_ms = (time.perf_counter() - t_act) * 1000.0
             total_ms = (time.perf_counter() - t_total_start) * 1000.0
             logger.info("[PIPE] Executed action(s) / injected text: %s (%.1fms)", summary, action_ms)

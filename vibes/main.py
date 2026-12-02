@@ -17,7 +17,9 @@ from vibes.overlay.answer_card import AskScreenCard
 from vibes.overlay.clipboard_card import ClipboardVaultCard
 from vibes.overlay.council_card import CouncilCardWindow
 from vibes.overlay.detective_overlay import DetectiveOverlay
+from vibes.overlay.file_shelf import extract_dropped_file_preview
 from vibes.overlay.hint_overlay import HintOverlayWindow
+from vibes.overlay.liquid_island import LiquidIslandController
 from vibes.overlay.pill_window import VibesPillWindow
 from vibes.overlay.qr_popup import QrPopupWindow
 from vibes.overlay.radial_menu import RadialMenuWindow
@@ -95,6 +97,12 @@ def main() -> int:
         pill.set_mode(config.mode.value)
         pill.set_theme(config.ui.theme)
 
+        liquid_island = LiquidIslandController(
+            hover_expand_enabled=config.ui.island_hover_expand,
+            file_shelf_enabled=config.ui.island_file_shelf,
+        )
+        liquid_island.set_quiet_indicator(config.speech.proactive_speech_mode != "voice")
+
         suit_orb = SuitOrbWindow(
             initial_x=config.overlay.pill_x,
             initial_y=config.overlay.pill_y,
@@ -125,14 +133,27 @@ def main() -> int:
 
         # Wire Orchestrator -> Pill / Control Center / Tray / Overlays
         orchestrator.state_changed.connect(pill.set_state)
+        orchestrator.state_changed.connect(liquid_island.set_state)
         orchestrator.state_changed.connect(suit_orb.set_state)
         orchestrator.mode_changed.connect(pill.set_mode)
         orchestrator.mode_changed.connect(suit_orb.set_mode)
         orchestrator.mode_changed.connect(tray.set_mode_checked)
         orchestrator.rms_updated.connect(pill.update_rms)
+        orchestrator.rms_updated.connect(liquid_island.update_rms)
         orchestrator.rms_updated.connect(suit_orb.update_rms)
         orchestrator.rms_updated.connect(control_center.update_mic_level)
         orchestrator.toast_ready.connect(pill.show_toast)
+        orchestrator.toast_ready.connect(
+            lambda msg, _ms: liquid_island.show_island_banner("Vibes", msg, duration_ms=2600)
+            if orchestrator.config.ui.hud_style == "dynamic_island" and msg
+            else None
+        )
+        orchestrator.island_banner_requested.connect(liquid_island.show_island_banner)
+        orchestrator.media_monitor.artwork_ready.connect(liquid_island.set_artwork)
+        orchestrator.media_monitor.timeline_updated.connect(liquid_island.set_timeline)
+        orchestrator.now_playing_changed.connect(liquid_island.set_now_playing)
+        orchestrator.timer_tick.connect(liquid_island.set_timer_text)
+        orchestrator.workshop_mode_changed.connect(liquid_island.set_workshop_live)
         orchestrator.meter_ready.connect(pill.show_meter)
         orchestrator.timer_tick.connect(pill.set_timer_text)
         orchestrator.timer_tick.connect(suit_orb.set_timer_text)
@@ -186,6 +207,55 @@ def main() -> int:
                 mind_palace.raise_(),
             )
         )
+        liquid_island.media_prev_requested.connect(orchestrator.media_monitor.previous_track)
+        liquid_island.media_play_pause_requested.connect(orchestrator.media_monitor.play_pause)
+        liquid_island.media_next_requested.connect(orchestrator.media_monitor.next_track)
+        liquid_island.volume_step_requested.connect(
+            lambda d: liquid_island.flash_volume(orchestrator.system_controls.adjust_volume(d))
+        )
+
+        def _on_island_quick_action(key: str) -> None:
+            if key == "toggle_quiet":
+                cur = orchestrator.config.speech.proactive_speech_mode
+                nxt = "voice" if cur != "voice" else "visual_only"
+                orchestrator.config.speech.proactive_speech_mode = nxt  # type: ignore[assignment]
+                orchestrator.config.save()
+                liquid_island.set_quiet_indicator(nxt != "voice")
+                liquid_island.show_island_banner("Speech Policy", f"Mode: {nxt}", duration_ms=2200)
+            elif key == "react":
+                orchestrator.execute_text_command("react to this screen")
+            elif key == "scouter":
+                orchestrator.execute_text_command("scouter on")
+            elif key == "workshop":
+                cmd = "stand by" if orchestrator.hands_free.workshop_mode else "workshop mode"
+                orchestrator.execute_text_command(cmd)
+            elif key == "atlas":
+                control_center.open_feature_atlas()
+
+        def _on_island_file_drop(action_key: str, paths: list) -> None:
+            if not paths:
+                return
+            from pathlib import Path
+
+            p0 = Path(paths[0])
+            if action_key == "holocron":
+                if not orchestrator.lan_bridge.is_running:
+                    orchestrator.lan_bridge.start()
+                from vibes.bridge.server import get_lan_ip
+
+                drop = orchestrator.drop_manager.create_drop(file_path=p0, ttl_sec=300.0, max_downloads=1)
+                url = f"http://{get_lan_ip()}:{orchestrator.config.bridge.port}/api/drop/{drop.drop_id}"
+                qr_img = orchestrator.drop_manager.generate_qr_pil(url)
+                qr_popup.show_qr(qr_img, url, 300)
+            elif action_key == "summarize":
+                preview = extract_dropped_file_preview(p0)
+                orchestrator.execute_text_command(f"summarize {p0.name}: {preview[:1200]}")
+            else:
+                liquid_island.show_island_banner("File Shelf", f"Pinned {p0.name}", accent="#22C55E", icon="📌", duration_ms=2200)
+
+        liquid_island.quick_action_requested.connect(_on_island_quick_action)
+        liquid_island.file_dropped_action.connect(_on_island_file_drop)
+
         orchestrator.domain_shockwave_requested.connect(domain_shockwave.trigger)
         orchestrator.radial_menu_requested.connect(
             lambda: radial_menu.open_at_cursor() if orchestrator.config.ui.radial_menu_enabled else None
@@ -195,12 +265,19 @@ def main() -> int:
         def _apply_hud_style(style: str) -> None:
             if not orchestrator.config.overlay.enabled:
                 pill.hide()
+                liquid_island.hide()
                 suit_orb.hide()
                 return
             if style == "suit_orb":
                 pill.hide()
+                liquid_island.hide()
                 suit_orb.show()
+            elif style == "dynamic_island":
+                pill.hide()
+                suit_orb.hide()
+                liquid_island.show()
             else:
+                liquid_island.hide()
                 suit_orb.hide()
                 pill.set_hud_style(style)
                 pill.show()
@@ -319,6 +396,7 @@ def main() -> int:
             confirm_card.close()
             answer_card.close()
             pill.close()
+            liquid_island.close()
             tray.hide()
             guard.release()
 

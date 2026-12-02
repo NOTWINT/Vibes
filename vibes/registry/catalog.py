@@ -313,6 +313,16 @@ class FeatureCatalog:
             FeatureEntry("the_kick", "Anti-Doomscroll Guard", "System & Guard", "v8.1",
                          "Detects prolonged Shorts/Reels/TikTok streaks and triggers a wake-up Kick.",
                          ["snooze kick"], codename="The Kick", config_toggle_path="focus.enabled"),
+            # v8.2 Liquid Island & Quiet-First Fix
+            FeatureEntry("liquid_island", "Liquid Dynamic Island", "Cinema & Personas", "v8.2",
+                         "Apple-grade spring-morphing top-center HUD with SMTC album art, split satellite & quick drawer.",
+                         [], config_toggle_path="ui.island_hover_expand"),
+            FeatureEntry("file_drop_shelf", "AirDrop File Drop Shelf", "Productivity & Files", "v8.2",
+                         "Drag files onto the Dynamic Island for Holocron QR, AI Summarize, or Pin-to-Shelf drag-out.",
+                         [], config_toggle_path="ui.island_file_shelf"),
+            FeatureEntry("quiet_speech_gate", "Quiet-First Proactive Speech Gate", "Core & Voice", "v8.2",
+                         "Routes passive background banter to silent Island banners unless proactive voice is opted in.",
+                         ["quiet mode on", "silent mode", "proactive voice on"]),
         ]
         for entry in builtins:
             self.register_feature(entry)

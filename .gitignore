@@ -1,0 +1,35 @@
+﻿# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets, local configs & personal runtime state
+.env
+.env.*
+config.json
+mcp_servers.json
+*.db
+*.sqlite
+*.sqlite3
+*.bak
+*.log
+
+# Models, audio/video dumps & build artifacts
+*.onnx
+*.gguf
+*.bin
+*.pt
+*.safetensors
+*.wav
+*.mp3
+*.jpg
+*.png
+dist/
+build/
+*.egg-info/
+.vscode/
+.idea/

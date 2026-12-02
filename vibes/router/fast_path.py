@@ -50,9 +50,12 @@ _VISUAL_CHOICE_RE = re.compile(
     r"^(?:(?:hey|karen|edith|jarvis|vibes|can you|please)\s+)*"
     r"(?:"
     r"(?:which|what|who)\s+.*?(?:\bthumbnails?\b|\bthese\b|\bthose\b|\bon\s+(?:this|the|my)\s+(?:page|screen)\b|\bin\s+(?:this|these|all\s+of\s+these)\b|\bright\s+here\b|\bon\s+here\b|\blooks?\s+best\b).*"
-    r"|(?:which one|which video|which link|which option)\s+(?:should i|do you recommend|looks best|to)(?:\s+to)?\s+(?:watch|pick|click|open|choose).*"
-    r"|(?:pick|choose|recommend|rate|compare|rank)\s+(?:one|the best|these|them|this)\b.*"
+    r"|which\s+.*?(?:do you think|should i|would you|looks best|is best).*"
+    r"|(?:what|how)\s+about\s+this(?:\s+(?:one|video|page|thumbnail).*)?"
+    r"|(?:pick|picking|choose|choosing|select|recommend|rate|compare|rank)\s+(?:one|a\s+video|something|the\s+best|these|them|this)\b.*"
+    r"|(?:pick one|choose one|recommend one)(?:\s+(?:from|on))?(?:\s+(?:this|the))?(?:\s+(?:page|screen))?"
     r"|(?:what should i watch|what looks good)(?:\s+(?:on this page|here))?"
+    r"|(?:name\s+background\s+tabs|what\s+tabs.*|what'?s\s+on\s+(?:my|the)\s+screen)"
     r")$",
     re.IGNORECASE,
 )

@@ -78,3 +78,4 @@ def start_outgoing_file_drag(widget: QWidget, file_path: Path) -> None:
     mime.setUrls([QUrl.fromLocalFile(str(file_path))])
     drag.setMimeData(mime)
     drag.exec(Qt.DropAction.CopyAction)
+

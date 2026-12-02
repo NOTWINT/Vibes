@@ -428,6 +428,22 @@ class LiquidIslandController(QWidget):
             self._lbl_art.setText("♪")
         self.update()
 
+    @staticmethod
+    def _format_mmss(seconds: float) -> str:
+        try:
+            val = float(seconds)
+            if not math.isfinite(val) or val < 0:
+                val = 0.0
+        except (TypeError, ValueError):
+            val = 0.0
+        total = int(round(val))
+        if total >= 3600:
+            h, rem = divmod(total, 3600)
+            m, s = divmod(rem, 60)
+            return f"{h}:{m:02d}:{s:02d}"
+        m, s = divmod(total, 60)
+        return f"{m}:{s:02d}"
+
     def set_timeline(self, pos_sec: float, dur_sec: float) -> None:
         self._pos_sec = pos_sec
         self._dur_sec = dur_sec
@@ -602,3 +618,4 @@ class LiquidIslandController(QWidget):
                 painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
                 lbl = self._state.value.title() if self._state != PillState.IDLE else ("WORKSHOP" if self._workshop_live else (self._timer_text or "Vibes"))
                 painter.drawText(QRectF(28, 0, main_w - 38, main_h), Qt.AlignVCenter | Qt.AlignLeft, lbl)
+

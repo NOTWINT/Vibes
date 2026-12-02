@@ -211,7 +211,7 @@ class ScreenWatcher:
         title: str,
         screenshot_b64: str | None = None,
     ) -> str | None:
-        return self.react_to_screen_once(hwnd, proc, title, screenshot_b64=screenshot_b64)
+        return self.react_to_screen_once(hwnd, proc, title, screenshot_b64=screenshot_b64, allow_skip=False)
 
     @staticmethod
     def annotate_sector_grid(pil_img):
@@ -338,24 +338,32 @@ class ScreenWatcher:
         proc: str,
         title: str,
         screenshot_b64: str | None = None,
+        allow_skip: bool = True,
     ) -> str | None:
-        """Capture active window (unless provided) and request a <=16-word quip or SKIP."""
+        """Capture active window (unless provided) and request a <=16-word quip."""
         if is_sensitive_window(title, proc, allow_inprivate=self.allow_inprivate_watch):
             return None
         b64 = screenshot_b64
         if not b64:
             b64, _, _ = ScreenCapture.capture_active_window(hwnd)
 
-        prompt = (
-            f"You are {self.persona} (banter_level={self.banter_level}/3). "
-            f"Active window: '{title}' ({proc}). "
-            "React to this screenshot with ONE punchy witty quip (<= 16 words) OR reply with the single word SKIP "
-            "if nothing interesting is on screen."
-        )
+        if allow_skip:
+            prompt = (
+                f"You are {self.persona} (banter_level={self.banter_level}/3). "
+                f"Active window: '{title}' ({proc}). "
+                "React to this screenshot with ONE punchy witty quip (<= 16 words) OR reply with the single word SKIP "
+                "if nothing interesting is on screen."
+            )
+        else:
+            prompt = (
+                f"You are {self.persona} (banter_level={self.banter_level}/3). "
+                f"Active window: '{title}' ({proc}). "
+                "The user explicitly asked you to react to their screen. Reply with ONE punchy witty quip (<= 16 words)."
+            )
         try:
             text = asyncio.run(self._call_vision_llm(prompt, b64))
             cleaned = (text or "").strip().strip('"')
-            if not cleaned or cleaned.upper() == "SKIP":
+            if not cleaned or (allow_skip and cleaned.upper() == "SKIP"):
                 return None
             return cleaned
         except Exception as exc:

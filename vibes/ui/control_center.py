@@ -414,6 +414,27 @@ class ControlCenterWindow(QMainWindow):
         sentry_row.addWidget(self._cmb_sentry_act)
         form.addRow("Suit Sentry:", sentry_row)
 
+        # Proactive Speech Policy & Liquid Dynamic Island (v8.2)
+        self._cmb_speech_policy = QComboBox()
+        for sp_lbl, sp_val in [
+            ("Visual Island Only (Recommended)", "visual_only"),
+            ("Off (Strictly On-Demand)", "off"),
+            ("Spoken Banter (Talkative)", "voice"),
+        ]:
+            self._cmb_speech_policy.addItem(sp_lbl, sp_val)
+        sp_idx = self._cmb_speech_policy.findData(self.config.speech.proactive_speech_mode)
+        self._cmb_speech_policy.setCurrentIndex(sp_idx if sp_idx >= 0 else 0)
+        form.addRow("Proactive Speech Policy:", self._cmb_speech_policy)
+
+        island_row = QHBoxLayout()
+        self._chk_island_hover = QCheckBox("Dynamic Island Hover-Expand")
+        self._chk_island_hover.setChecked(self.config.ui.island_hover_expand)
+        self._chk_island_shelf = QCheckBox("Drag-and-Drop File Shelf")
+        self._chk_island_shelf.setChecked(self.config.ui.island_file_shelf)
+        island_row.addWidget(self._chk_island_hover)
+        island_row.addWidget(self._chk_island_shelf)
+        form.addRow("Liquid Island:", island_row)
+
         # Voice Studio (v6.0)
         self._cmb_vs_tts = QComboBox()
         for t_lbl, t_val in [
@@ -1619,6 +1640,9 @@ class ControlCenterWindow(QMainWindow):
         cfg.persona.banter_level = self._sld_banter.value()
         cfg.ui.hud_style = self._cmb_hud_style.currentData() or "dynamic_island"
         cfg.ui.theme = self._cmb_theme.currentData() or "homecoming_cyan"
+        cfg.ui.island_hover_expand = self._chk_island_hover.isChecked()
+        cfg.ui.island_file_shelf = self._chk_island_shelf.isChecked()
+        cfg.speech.proactive_speech_mode = self._cmb_speech_policy.currentData() or "visual_only"
         cfg.screen_watch.enabled = self._chk_screen_watch.isChecked()
         cfg.screen_watch.vision_enabled = self._chk_vision_watch.isChecked()
         cfg.screen_watch.local_vlm_url = self._edt_vlm_url.text().strip()
