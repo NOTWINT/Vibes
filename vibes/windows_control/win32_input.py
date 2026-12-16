@@ -191,13 +191,29 @@ def release_modifiers() -> None:
         time.sleep(0.005)
 
 
+KEY_ALIASES: dict[str, str] = {
+    "volumeup": "volume_up",
+    "volumedown": "volume_down",
+    "volumemute": "volume_mute",
+    "mediaplaypause": "media_play_pause",
+    "medianext": "media_next_track",
+    "mediaprev": "media_prev_track",
+    "mediaprevious": "media_prev_track",
+}
+
+
+def normalize_key_name(key: str) -> str:
+    norm = (key or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return KEY_ALIASES.get(norm, norm)
+
+
 def send_hotkey(keys: list[str]) -> bool:
     """Press and release a key combination cleanly via Win32 SendInput."""
     if not IS_WINDOWS or not keys:
         return False
     vks: list[int] = []
     for k in keys:
-        norm = k.strip().lower().replace("-", "_")
+        norm = normalize_key_name(k)
         vk = VK_MAP.get(norm)
         if vk is None and len(norm) == 1:
             vk = ord(norm.upper())

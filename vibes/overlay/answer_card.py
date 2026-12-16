@@ -18,9 +18,10 @@ from vibes.overlay.pill_window import apply_no_activate_style
 
 
 class AskScreenCard(QWidget):
-    """Floating answer card docked above the Vibes pill with Copy / Insert / Close."""
+    """Floating answer card docked above the Vibes pill with Copy / Copy OCR / Save to Notes / Insert / Close."""
 
     insert_requested = Signal(str)
+    save_notes_requested = Signal(str)
 
     def __init__(self) -> None:
         super().__init__(
@@ -34,7 +35,8 @@ class AskScreenCard(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
 
         self._answer_text = ""
-        self.resize(460, 300)
+        self._ocr_text = ""
+        self.resize(480, 310)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -65,22 +67,31 @@ class AskScreenCard(QWidget):
 
         footer = QHBoxLayout()
         btn_copy = QPushButton("Copy")
+        self._btn_copy_ocr = QPushButton("Copy OCR")
+        self._btn_copy_ocr.setVisible(False)
+        btn_notes = QPushButton("Save to Notes")
         btn_insert = QPushButton("Insert at Cursor")
         btn_style = (
             "QPushButton { background: #1E2536; color: #E2E8F0; border: 1px solid #2E374D; "
-            "border-radius: 7px; padding: 6px 12px; font-weight: 600; }"
+            "border-radius: 7px; padding: 6px 10px; font-weight: 600; font-size: 11px; }"
             "QPushButton:hover { border-color: #38BDF8; color: #FFFFFF; }"
         )
         btn_copy.setStyleSheet(btn_style)
+        self._btn_copy_ocr.setStyleSheet(btn_style)
+        btn_notes.setStyleSheet(btn_style)
         btn_insert.setStyleSheet(
             "QPushButton { background: #0284C7; color: #FFFFFF; border: 1px solid #38BDF8; "
-            "border-radius: 7px; padding: 6px 12px; font-weight: 600; }"
+            "border-radius: 7px; padding: 6px 10px; font-weight: 600; font-size: 11px; }"
             "QPushButton:hover { background: #0EA5E9; }"
         )
         btn_copy.clicked.connect(lambda: pyperclip.copy(self._answer_text))
+        self._btn_copy_ocr.clicked.connect(lambda: pyperclip.copy(self._ocr_text))
+        btn_notes.clicked.connect(lambda: self.save_notes_requested.emit(self._answer_text) if self._answer_text else None)
         btn_insert.clicked.connect(self._on_insert)
         footer.addStretch()
         footer.addWidget(btn_copy)
+        footer.addWidget(self._btn_copy_ocr)
+        footer.addWidget(btn_notes)
         footer.addWidget(btn_insert)
         root.addLayout(footer)
 
@@ -88,7 +99,12 @@ class AskScreenCard(QWidget):
         super().showEvent(event)
         apply_no_activate_style(int(self.winId()))
 
-    def show_answer(self, markdown_text: str, anchor_center: QPoint) -> None:
+    def set_ocr_text(self, ocr_text: str) -> None:
+        self._ocr_text = (ocr_text or "").strip()
+        self._btn_copy_ocr.setVisible(bool(self._ocr_text))
+
+    def show_answer(self, markdown_text: str, anchor_center: QPoint, ocr_text: str = "") -> None:
+        self.set_ocr_text(ocr_text)
         self._answer_text = markdown_text.strip()
         self._viewer.setMarkdown(self._answer_text)
         x = max(12, anchor_center.x() - self.width() // 2)

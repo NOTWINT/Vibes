@@ -15,6 +15,10 @@ SAMPLE_RATE = 16000
 CHANNELS = 1
 
 
+class AudioDeviceError(RuntimeError):
+    """Structured error raised when microphone capture cannot be opened or permitted."""
+
+
 def trim_silence(
     audio: np.ndarray,
     sample_rate: int = SAMPLE_RATE,
@@ -60,14 +64,21 @@ class AudioHub:
         with self._lock:
             self._subscribers[name] = callback
             if self._stream is None:
-                self._stream = sd.InputStream(
-                    samplerate=self.sample_rate,
-                    channels=CHANNELS,
-                    dtype="float32",
-                    blocksize=self.blocksize,
-                    callback=self._on_audio,
-                )
-                self._stream.start()
+                try:
+                    stream = sd.InputStream(
+                        samplerate=self.sample_rate,
+                        channels=CHANNELS,
+                        dtype="float32",
+                        blocksize=self.blocksize,
+                        callback=self._on_audio,
+                    )
+                    stream.start()
+                    self._stream = stream
+                except Exception as exc:
+                    self._subscribers.pop(name, None)
+                    self._stream = None
+                    logger.warning("AudioHub failed to open microphone stream: %s", exc)
+                    raise AudioDeviceError(f"Microphone unavailable or permission denied: {exc}") from exc
 
     def unsubscribe(self, name: str) -> None:
         stream_to_close = None

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
+from pathlib import Path
 import re
 import threading
 import time
 from typing import Callable
 
+from vibes.config import get_app_data_dir, get_bundle_dir
 from vibes.windows_control.context_inspector import ContextInspector
 
 logger = logging.getLogger("vibes.sentry")
@@ -27,6 +30,7 @@ class SuitSentry:
         welcome_back_enabled: bool = True,
         shoulder_surf_enabled: bool = True,
         shoulder_surf_action: str = "notify_only",
+        camera_index: int = 0,
         absence_threshold_sec: float = 300.0,
         cooldown_sec: float = 45.0,
         on_welcome_back: Callable[[str], None] | None = None,
@@ -37,6 +41,7 @@ class SuitSentry:
         self.welcome_back_enabled = welcome_back_enabled
         self.shoulder_surf_enabled = shoulder_surf_enabled
         self.shoulder_surf_action = shoulder_surf_action
+        self.camera_index = int(camera_index)
         self.absence_threshold_sec = absence_threshold_sec
         self.cooldown_sec = cooldown_sec
         self.on_welcome_back = on_welcome_back
@@ -54,6 +59,10 @@ class SuitSentry:
 
     def start(self) -> None:
         if self.is_running:
+            return
+        if importlib.util.find_spec("cv2") is None or importlib.util.find_spec("ultralytics") is None:
+            self.enabled = False
+            logger.info("SuitSentry dormant: optional 'opencv-python' / 'ultralytics' packages not installed.")
             return
         self.enabled = True
         self._stop_event.clear()
@@ -78,9 +87,9 @@ class SuitSentry:
             self.enabled = False
             return
 
-        cap = cv2.VideoCapture(0)
-        if not cap.isOpened():
-            msg = "Suit Sentry: Webcam unavailable."
+        cap = cv2.VideoCapture(self.camera_index)
+        if not cap or not cap.isOpened():
+            msg = f"Suit Sentry: Webcam (index {self.camera_index}) unavailable."
             logger.warning(msg)
             if self.on_error:
                 self.on_error(msg)
@@ -88,7 +97,11 @@ class SuitSentry:
             return
 
         try:
-            model = YOLO("yolo11n.pt")
+            bundled = get_bundle_dir() / "models" / "yolo11n.pt"
+            appdata_dir = get_app_data_dir() / "models"
+            appdata_dir.mkdir(parents=True, exist_ok=True)
+            yolo_path = bundled if bundled.exists() else (appdata_dir / "yolo11n.pt")
+            model = YOLO(str(yolo_path))
             while not self._stop_event.is_set():
                 ok, frame = cap.read()
                 if ok and frame is not None:

@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from vibes import APP_VERSION
 from vibes.actions.notes import NotesVault
 from vibes.actions.obs_controller import ObsController
 from vibes.actions.webhooks import fire_webhook
@@ -128,13 +129,18 @@ class ControlCenterWindow(QMainWindow):
     _connection_test_done = Signal(bool, str)
     _webhook_test_done = Signal(bool, str)
     _kokoro_dl_progress = Signal(str, int)
+    _mcp_reload_done = Signal(str)
+    _obs_test_done = Signal(bool, str)
+    _rag_reindex_done = Signal(str)
+    _sleep_cycle_done = Signal(str)
 
-    def __init__(self, config: VibesConfig) -> None:
+    def __init__(self, config: VibesConfig, skill_registry: SkillRegistry | None = None) -> None:
         super().__init__()
         self.config = config
+        self._skill_registry = skill_registry
         self._records: list[InvocationRecord] = []
 
-        self.setWindowTitle("Vibes v8.0 — Feature Atlas & Tactical Core")
+        self.setWindowTitle(f"Vibes v{APP_VERSION} — Now Island & Daily-Driver Core")
         self.resize(1040, 720)
         self._apply_theme_qss(config.ui.theme)
 
@@ -205,6 +211,10 @@ class ControlCenterWindow(QMainWindow):
         self._connection_test_done.connect(self._on_test_connection_result)
         self._webhook_test_done.connect(self._on_test_webhook_result)
         self._kokoro_dl_progress.connect(self._on_kokoro_progress)
+        self._mcp_reload_done.connect(self._on_mcp_reload_done)
+        self._obs_test_done.connect(self._on_obs_test_done)
+        self._rag_reindex_done.connect(self._on_rag_reindex_done)
+        self._sleep_cycle_done.connect(self._on_sleep_cycle_done)
         self._refresh_language_warning()
 
     def open_feature_atlas(self) -> None:
@@ -591,10 +601,10 @@ class ControlCenterWindow(QMainWindow):
         evo_btns = QHBoxLayout()
         btn_refresh_evo = QPushButton("Refresh Stats")
         btn_refresh_evo.clicked.connect(self._refresh_evolution_tab)
-        btn_sleep_now = QPushButton("Run Sleep Cycle Now")
-        btn_sleep_now.clicked.connect(self._run_sleep_cycle_from_ui)
+        self._btn_sleep_now = QPushButton("Run Sleep Cycle Now")
+        self._btn_sleep_now.clicked.connect(self._run_sleep_cycle_from_ui)
         evo_btns.addWidget(btn_refresh_evo)
-        evo_btns.addWidget(btn_sleep_now)
+        evo_btns.addWidget(self._btn_sleep_now)
         evo_btns.addStretch()
         layout.addLayout(evo_btns)
 
@@ -705,11 +715,11 @@ class ControlCenterWindow(QMainWindow):
         self._lbl_mcp_status = QLabel("Config: mcp_servers.json")
         btn_open_mcp = QPushButton("Open mcp_servers.json")
         btn_open_mcp.clicked.connect(self._open_mcp_json)
-        btn_reload_mcp = QPushButton("Reload Servers")
-        btn_reload_mcp.clicked.connect(self._reload_mcp_from_ui)
+        self._btn_reload_mcp = QPushButton("Reload Servers")
+        self._btn_reload_mcp.clicked.connect(self._reload_mcp_from_ui)
         mcp_row.addWidget(self._lbl_mcp_status, 1)
         mcp_row.addWidget(btn_open_mcp)
-        mcp_row.addWidget(btn_reload_mcp)
+        mcp_row.addWidget(self._btn_reload_mcp)
         form.addRow("MCP Client Hub:", mcp_row)
 
         # 3. Screen Rewind
@@ -750,13 +760,13 @@ class ControlCenterWindow(QMainWindow):
         self._edt_obs_pw = QLineEdit(self.config.obs.password)
         self._edt_obs_pw.setEchoMode(QLineEdit.Password)
         self._edt_obs_pw.setPlaceholderText("OBS Password (optional)")
-        btn_test_obs = QPushButton("Test OBS")
-        btn_test_obs.clicked.connect(self._test_obs_from_ui)
+        self._btn_test_obs = QPushButton("Test OBS")
+        self._btn_test_obs.clicked.connect(self._test_obs_from_ui)
         self._lbl_obs_status = QLabel("")
         obs_row.addWidget(self._edt_obs_host)
         obs_row.addWidget(self._edt_obs_port)
         obs_row.addWidget(self._edt_obs_pw)
-        obs_row.addWidget(btn_test_obs)
+        obs_row.addWidget(self._btn_test_obs)
         obs_row.addWidget(self._lbl_obs_status)
         form.addRow("OBS WebSocket v5:", obs_row)
 
@@ -775,12 +785,12 @@ class ControlCenterWindow(QMainWindow):
         btn_add_rag.clicked.connect(self._add_rag_folder)
         btn_del_rag = QPushButton("Remove Selected")
         btn_del_rag.clicked.connect(self._remove_rag_folder)
-        btn_reindex_rag = QPushButton("Reindex Now")
-        btn_reindex_rag.clicked.connect(self._reindex_rag_from_ui)
+        self._btn_reindex_rag = QPushButton("Reindex Now")
+        self._btn_reindex_rag.clicked.connect(self._reindex_rag_from_ui)
         self._lbl_rag_stats = QLabel("")
         rag_btns.addWidget(btn_add_rag)
         rag_btns.addWidget(btn_del_rag)
-        rag_btns.addWidget(btn_reindex_rag)
+        rag_btns.addWidget(self._btn_reindex_rag)
         rag_btns.addWidget(self._lbl_rag_stats, 1)
         layout.addLayout(rag_btns)
 
@@ -842,21 +852,60 @@ class ControlCenterWindow(QMainWindow):
             self._lbl_mcp_status.setText(str(p))
 
     def _reload_mcp_from_ui(self) -> None:
-        hub = McpClientHub()
-        states = hub.reload_servers()
-        conn = sum(1 for s in states.values() if s.status == "connected")
-        self._lbl_mcp_status.setText(f"{conn}/{len(states)} servers connected ({len(hub.list_tools())} tools)")
-        hub.shutdown()
+        self._btn_reload_mcp.setEnabled(False)
+        self._lbl_mcp_status.setText("Reloading MCP servers...")
+
+        def _worker() -> None:
+            hub = None
+            try:
+                hub = McpClientHub()
+                states = hub.reload_servers()
+                conn = sum(1 for s in states.values() if s.status == "connected")
+                msg = f"{conn}/{len(states)} servers connected ({len(hub.list_tools())} tools)"
+            except Exception as exc:
+                msg = f"MCP reload error: {str(exc)[:60]}"
+            finally:
+                if hub is not None:
+                    try:
+                        hub.shutdown()
+                    except Exception:
+                        pass
+            self._mcp_reload_done.emit(msg)
+
+        threading.Thread(target=_worker, daemon=True, name="McpReloadUI").start()
+
+    def _on_mcp_reload_done(self, msg: str) -> None:
+        self._lbl_mcp_status.setText(msg)
+        self._btn_reload_mcp.setEnabled(True)
 
     def _clear_rewind_from_ui(self) -> None:
         cnt = ScreenRewindManager().clear_history()
         self._lbl_rewind_disk.setText(f"Cleared ({cnt})")
 
     def _test_obs_from_ui(self) -> None:
-        port = int(self._edt_obs_port.text().strip() or 4455)
-        obs = ObsController(self._edt_obs_host.text().strip() or "127.0.0.1", port, self._edt_obs_pw.text())
-        ok, msg = obs.execute_action("status")
+        host = self._edt_obs_host.text().strip() or "127.0.0.1"
+        try:
+            port = int(self._edt_obs_port.text().strip() or 4455)
+        except ValueError:
+            self._lbl_obs_status.setText("Invalid port")
+            return
+        pw = self._edt_obs_pw.text()
+        self._btn_test_obs.setEnabled(False)
+        self._lbl_obs_status.setText("Testing OBS...")
+
+        def _worker() -> None:
+            try:
+                obs = ObsController(host, port, pw)
+                ok, msg = obs.execute_action("status")
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            self._obs_test_done.emit(ok, msg)
+
+        threading.Thread(target=_worker, daemon=True, name="ObsTestUI").start()
+
+    def _on_obs_test_done(self, ok: bool, msg: str) -> None:
         self._lbl_obs_status.setText(msg if ok else f"Failed: {msg[:40]}")
+        self._btn_test_obs.setEnabled(True)
 
     def _add_rag_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select Folder to Index")
@@ -870,8 +919,22 @@ class ControlCenterWindow(QMainWindow):
 
     def _reindex_rag_from_ui(self) -> None:
         folders = [self._lst_rag_folders.item(i).text() for i in range(self._lst_rag_folders.count())]
-        res = LocalKnowledgeBase().index_folders(folders)
-        self._lbl_rag_stats.setText(f"Indexed {res['indexed_files']} files (+{res['chunks_added']} chunks)")
+        self._btn_reindex_rag.setEnabled(False)
+        self._lbl_rag_stats.setText("Indexing folders...")
+
+        def _worker() -> None:
+            try:
+                res = LocalKnowledgeBase().index_folders(folders)
+                msg = f"Indexed {res['indexed_files']} files (+{res['chunks_added']} chunks)"
+            except Exception as exc:
+                msg = f"Index failed: {str(exc)[:60]}"
+            self._rag_reindex_done.emit(msg)
+
+        threading.Thread(target=_worker, daemon=True, name="RagReindexUI").start()
+
+    def _on_rag_reindex_done(self, msg: str) -> None:
+        self._lbl_rag_stats.setText(msg)
+        self._btn_reindex_rag.setEnabled(True)
 
     def _add_hw_row(self, name: str, kind: str, endpoint: str, cmds: str) -> None:
         r = self._tbl_hw.rowCount()
@@ -923,9 +986,25 @@ class ControlCenterWindow(QMainWindow):
     def _run_sleep_cycle_from_ui(self) -> None:
         from vibes.actions.notes import NotesVault
 
-        vault = NotesVault(markdown_folder=self.config.notes.markdown_folder)
-        self._learning_ui.run_sleep_cycle(vault)
+        self._btn_sleep_now.setEnabled(False)
+        self._lbl_evo_stats.setText("Running Sleep Cycle...")
+        md_folder = self.config.notes.markdown_folder
+
+        def _worker() -> None:
+            try:
+                vault = NotesVault(markdown_folder=md_folder)
+                self._learning_ui.run_sleep_cycle(vault)
+                msg = "Sleep Cycle complete."
+            except Exception as exc:
+                msg = f"Sleep Cycle failed: {str(exc)[:60]}"
+            self._sleep_cycle_done.emit(msg)
+
+        threading.Thread(target=_worker, daemon=True, name="SleepCycleUI").start()
+
+    def _on_sleep_cycle_done(self, msg: str) -> None:
         self._refresh_evolution_tab()
+        self._lbl_evo_stats.setText(f"{self._lbl_evo_stats.text()} | {msg}")
+        self._btn_sleep_now.setEnabled(True)
 
     def _compile_selected_reflex(self) -> None:
         row = self._tbl_reflex.currentRow()
@@ -1124,7 +1203,7 @@ class ControlCenterWindow(QMainWindow):
         sk_row = QHBoxLayout()
         self._lbl_skills_list = QLabel("Loading skills...")
         btn_reload_sk = QPushButton("Reload Skills")
-        btn_reload_sk.clicked.connect(self._refresh_skills_view)
+        btn_reload_sk.clicked.connect(lambda: self._refresh_skills_view(reload_disk=True))
         btn_open_sk = QPushButton("Open Skills Folder")
         btn_open_sk.clicked.connect(self._open_skills_folder)
         sk_row.addWidget(self._lbl_skills_list, 1)
@@ -1136,11 +1215,15 @@ class ControlCenterWindow(QMainWindow):
         scroll.setWidget(tab)
         return scroll
 
-    def _refresh_skills_view(self) -> None:
-        reg = SkillRegistry()
-        cnt = reg.reload_skills()
-        names = ", ".join(s.name for s in reg.list_skills()) or "none"
-        self._lbl_skills_list.setText(f"{cnt} skill(s): {names}")
+    def _refresh_skills_view(self, reload_disk: bool = False) -> None:
+        if self._skill_registry is None:
+            self._skill_registry = SkillRegistry()
+        reg = self._skill_registry
+        if reload_disk:
+            reg.reload_skills()
+        skills = reg.list_skills()
+        names = ", ".join(s.name for s in skills) or "none"
+        self._lbl_skills_list.setText(f"{len(skills)} skill(s): {names}")
 
     @staticmethod
     def _open_skills_folder() -> None:

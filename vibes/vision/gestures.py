@@ -49,6 +49,7 @@ class AirGestureController:
         on_peace_hold: Callable[[], None] | None = None,
         on_error: Callable[[str], None] | None = None,
         can_capture_fn: Callable[[], bool] | None = None,
+        camera_index: int = 0,
     ) -> None:
         self.on_palm_hold = on_palm_hold
         self.on_pinch_drag = on_pinch_drag
@@ -56,6 +57,7 @@ class AirGestureController:
         self.on_peace_hold = on_peace_hold
         self.on_error = on_error
         self._can_capture_fn = can_capture_fn
+        self.camera_index = int(camera_index)
 
         self._lock = threading.Lock()
         self._running = False
@@ -163,7 +165,13 @@ class AirGestureController:
             cap = None
             hands = None
             try:
-                cap = cv2.VideoCapture(0)
+                cap = cv2.VideoCapture(self.camera_index)
+                if not cap or not cap.isOpened():
+                    msg = f"Air-Gestures: Webcam (index {self.camera_index}) unavailable."
+                    logger.warning(msg)
+                    if self.on_error:
+                        self.on_error(msg)
+                    return
                 hands = mp.solutions.hands.Hands(
                     max_num_hands=1,
                     min_detection_confidence=0.6,

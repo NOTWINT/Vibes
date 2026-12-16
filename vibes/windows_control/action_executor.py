@@ -105,7 +105,7 @@ class ActionExecutor:
             return self._switch_window(query)
 
         if t == ActionType.WINDOW_OP:
-            op = str(args.get("op", "")).upper()
+            op = str(args.get("op") or args.get("operation") or args.get("action") or "").strip().upper()
             return self._window_op(op, context)
 
         if t == ActionType.HOTKEY:
@@ -287,6 +287,9 @@ class ActionExecutor:
         if op == "MAXIMIZE" and hwnd:
             user32.ShowWindow(hwnd, SW_MAXIMIZE)
             return True, "Maximized window"
+        if op == "RESTORE" and hwnd:
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            return True, "Restored window"
         if op == "CLOSE" and hwnd:
             user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
             return True, "Closed window"

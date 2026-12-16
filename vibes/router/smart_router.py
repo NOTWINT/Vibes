@@ -320,10 +320,17 @@ class SmartRouter:
             tone=tone,
         )
         if mode == VibesMode.AUTO and not is_input_focused:
+            if is_ask_screen_trigger(transcript):
+                return RouterResult(
+                    intent=RouterIntent.ASK_SCREEN,
+                    cleaned_text=cleaned,
+                    actions=[ActionStep(type=ActionType.ASK_SCREEN, args={"answer": cleaned})],
+                    source="offline_fallback",
+                )
             return RouterResult(
-                intent=RouterIntent.ASK_SCREEN,
+                intent=RouterIntent.ACTION,
                 cleaned_text=cleaned,
-                actions=[ActionStep(type=ActionType.ASK_SCREEN, args={"answer": cleaned})],
+                actions=[],
                 source="offline_fallback",
             )
         return RouterResult(

@@ -70,6 +70,10 @@ class VramMemoryGuard:
     def under_pressure(self) -> bool:
         return self._under_pressure
 
+    def peek_vram_pct(self) -> float | None:
+        """Return last cached VRAM % immediately without spawning nvidia-smi."""
+        return self._cached_vram[1]
+
     def get_vram_pct_cached(self, ttl_sec: float = 15.0) -> float | None:
         now = time.monotonic()
         if (now - self._cached_vram[0]) < ttl_sec and self._cached_vram[0] > 0:
@@ -127,6 +131,10 @@ class VramMemoryGuard:
             self._stop_event.clear()
 
         def _loop() -> None:
+            try:
+                self.get_vram_pct_cached(15.0)
+            except Exception:
+                pass
             while not self._stop_event.wait(15.0):
                 try:
                     vram = self.get_vram_pct_cached(15.0)

@@ -1,4 +1,4 @@
-﻿# Virtual environments & Python caches
+# Virtual environments & Python caches
 .venv/
 venv/
 __pycache__/
@@ -30,6 +30,7 @@ mcp_servers.json
 *.png
 dist/
 build/
+*.zip
 *.egg-info/
 .vscode/
 .idea/

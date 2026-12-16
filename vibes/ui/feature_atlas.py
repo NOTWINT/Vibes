@@ -19,11 +19,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from vibes import APP_VERSION
 from vibes.registry.catalog import FEATURE_CATEGORIES, FeatureCatalog, FeatureEntry, set_nested_attr
 
 
 class FeatureAtlasPage(QWidget):
-    """Searchable Feature Atlas dashboard for all Vibes v1.0–v8.0 capabilities."""
+    """Searchable Feature Atlas dashboard for all Vibes v1.0–v8.4 capabilities."""
 
     def __init__(
         self,
@@ -44,7 +45,7 @@ class FeatureAtlasPage(QWidget):
         root.setContentsMargins(20, 20, 20, 20)
         root.setSpacing(12)
 
-        hdr = QLabel("Feature Atlas — Every Vibes Capability (v1.0–v8.0)")
+        hdr = QLabel(f"Feature Atlas — Every Vibes Capability (v{APP_VERSION})")
         hdr.setObjectName("HeaderTitle")
         root.addWidget(hdr)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import secrets
 import sys
@@ -48,10 +49,24 @@ DEFAULT_CUSTOM_BOOKMARKS: dict[str, str] = {
 }
 
 
-def get_app_data_dir() -> Path:
-    appdata = os.environ.get("APPDATA")
-    base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
-    target = base / "Vibes"
+def is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def get_bundle_dir() -> Path:
+    if is_frozen() and hasattr(sys, "_MEIPASS"):
+        return Path(getattr(sys, "_MEIPASS"))
+    return Path(__file__).resolve().parent.parent
+
+
+def get_app_data_dir(override_dir: str = "") -> Path:
+    raw = (override_dir or "").strip() or os.environ.get("VIBES_DATA_DIR", "").strip()
+    if raw:
+        target = Path(raw).expanduser()
+    else:
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        target = base / "Vibes"
     target.mkdir(parents=True, exist_ok=True)
     return target
 
@@ -75,7 +90,12 @@ def setup_logging(level: int = logging.INFO) -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler = RotatingFileHandler(
+        log_file,
+        maxBytes=2_000_000,
+        backupCount=3,
+        encoding="utf-8",
+    )
     file_handler.setFormatter(fmt)
     root.addHandler(file_handler)
 
@@ -88,6 +108,8 @@ class SttConfig(BaseModel):
     backend: Literal["local", "api"] = "local"
     local_backend: Literal["faster_whisper", "parakeet_onnx"] = "faster_whisper"
     local_model: str = "base.en"
+    cpu_fallback_model: str = "base.en"
+    cpu_threads: int = 6
     mic_conditioning: bool = True
     api_base_url: str = "https://api.groq.com/openai/v1"
     api_key: str = ""
@@ -113,6 +135,11 @@ class HandsFreeConfig(BaseModel):
     silence_timeout_sec: float = 1.2
     min_utterance_sec: float = 0.4
     max_utterance_sec: float = 20.0
+    post_wake_discard_ms: int = 250
+    initial_speech_wait_sec: float = 4.5
+    speech_confirm_ms: int = 180
+    trailing_silence_sec: float = 1.6
+    max_command_sec: float = 15.0
     follow_up_window_enabled: bool = True
     follow_up_window_sec: float = 6.0
 
@@ -189,7 +216,7 @@ class SpeechConfig(BaseModel):
 class SuitSenseConfig(BaseModel):
     startup_greeting: bool = True
     boot_briefing: bool = False
-    pinned_repos: list[str] = Field(default_factory=lambda: [r"d:\Vibes"])
+    pinned_repos: list[str] = Field(default_factory=list)
     low_battery_alert: bool = True
     high_ram_alert: bool = True
     hydration_nudge: bool = False
@@ -246,6 +273,11 @@ class BridgeConfig(BaseModel):
     port: int = 8765
     auth_token: str = Field(default_factory=lambda: secrets.token_hex(8))
     devices: list[HardwareDeviceConfig] = Field(default_factory=list)
+
+
+class AudioDuckConfig(BaseModel):
+    auto_duck_enabled: bool = True
+    duck_level: float = 0.22
 
 
 class SystemAudioConfig(BaseModel):
@@ -306,6 +338,8 @@ class SystemReliabilityConfig(BaseModel):
     ram_threshold_pct: float = 88.0
     heavy_apps: list[str] = Field(default_factory=lambda: ["resolve.exe", "lm studio.exe"])
     auto_rebind_audio: bool = True
+    data_dir: str = ""
+    low_disk_gb: float = 8.0
 
 
 class TimeStoneConfig(BaseModel):
@@ -316,6 +350,8 @@ class HotkeyConfig(BaseModel):
     push_to_talk: str = "tilde"
     mode_cycle: str = "ctrl+shift+v"
     abort_key: str = "esc"
+    snip_solve: str = "ctrl+shift+s"
+    command_palette: str = "ctrl+space"
     double_tap_ms: int = 320
 
 
@@ -384,6 +420,7 @@ DEFAULT_SCREEN_BANTER_RULES: list[ScreenBanterRule] = [
 
 class VibesConfig(BaseModel):
     mode: VibesMode = VibesMode.AUTO
+    camera_index: int = 0
     stt: SttConfig = Field(default_factory=SttConfig)
     llm: LlmConfig = Field(default_factory=LlmConfig)
     hotkeys: HotkeyConfig = Field(default_factory=HotkeyConfig)
@@ -409,6 +446,7 @@ class VibesConfig(BaseModel):
     file_finder: FileFinderConfig = Field(default_factory=FileFinderConfig)
     bridge: BridgeConfig = Field(default_factory=BridgeConfig)
     system_audio: SystemAudioConfig = Field(default_factory=SystemAudioConfig)
+    audio: AudioDuckConfig = Field(default_factory=AudioDuckConfig)
     knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
     rewind: RewindConfig = Field(default_factory=RewindConfig)
     gestures: GesturesConfig = Field(default_factory=GesturesConfig)
@@ -539,7 +577,7 @@ class VibesConfig(BaseModel):
         target = path or get_config_path()
         if target.exists():
             try:
-                raw = target.read_text(encoding="utf-8")
+                raw = target.read_text(encoding="utf-8-sig")
                 cfg = cls.model_validate_json(raw)
                 # Merge any missing default bookmarks without overwriting user-edited keys
                 for k, v in DEFAULT_CUSTOM_BOOKMARKS.items():
@@ -566,11 +604,14 @@ def set_windows_startup(enabled: bool) -> bool:
         key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
-                project_root = Path(__file__).resolve().parent.parent
-                pythonw = project_root / ".venv" / "Scripts" / "pythonw.exe"
-                if not pythonw.exists():
-                    pythonw = Path(sys.executable)
-                cmd = f'"{pythonw}" -m vibes.main'
+                if is_frozen():
+                    cmd = f'"{sys.executable}"'
+                else:
+                    project_root = get_bundle_dir()
+                    pythonw = project_root / ".venv" / "Scripts" / "pythonw.exe"
+                    if not pythonw.exists():
+                        pythonw = Path(sys.executable)
+                    cmd = f'"{pythonw}" -m vibes.main'
                 winreg.SetValueEx(key, "VibesVoiceAssistant", 0, winreg.REG_SZ, cmd)
             else:
                 try:

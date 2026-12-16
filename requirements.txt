@@ -8,7 +8,6 @@ numpy==2.5.5
 faster-whisper==1.2.1
 httpx==0.29.0
 pydantic==2.14.4
-pytest==9.2.0
 mss==10.2.0
 Pillow==13.0.0
 pycaw==20260927

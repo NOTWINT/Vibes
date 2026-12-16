@@ -14,7 +14,9 @@ from vibes.models import VibesMode
 from vibes.orchestrator import VibesOrchestrator
 from vibes.overlay.agent_hud import AgentMissionHud, CommandConfirmCard
 from vibes.overlay.answer_card import AskScreenCard
+from vibes.overlay.caption_bar import CaptionBarWindow
 from vibes.overlay.clipboard_card import ClipboardVaultCard
+from vibes.overlay.command_palette import CommandPaletteIndex, CommandPaletteWindow
 from vibes.overlay.council_card import CouncilCardWindow
 from vibes.overlay.detective_overlay import DetectiveOverlay
 from vibes.overlay.file_shelf import extract_dropped_file_preview
@@ -24,7 +26,9 @@ from vibes.overlay.pill_window import VibesPillWindow
 from vibes.overlay.qr_popup import QrPopupWindow
 from vibes.overlay.radial_menu import RadialMenuWindow
 from vibes.overlay.reticle_overlay import ReticleOverlayWindow
+from vibes.overlay.snip_overlay import SnipOverlayWindow
 from vibes.overlay.spotlight_overlay import SpotlightOverlay
+from vibes.overlay.sticky_pin import StickyPinManager
 from vibes.overlay.suit_orb import SuitOrbWindow
 from vibes.overlay.swarm_dock import SwarmDockWindow
 from vibes.overlay.telemetry_strip import TelemetryStripWindow
@@ -102,6 +106,22 @@ def main() -> int:
             file_shelf_enabled=config.ui.island_file_shelf,
         )
         liquid_island.set_quiet_indicator(config.speech.proactive_speech_mode != "voice")
+        liquid_island.set_persona(config.persona.active_persona, get_theme(config.ui.theme).accent)
+        caption_bar = CaptionBarWindow()
+        snip_overlay = SnipOverlayWindow(accent_hex=get_theme(config.ui.theme).accent)
+        sticky_pins = StickyPinManager()
+        palette_index = CommandPaletteIndex()
+        command_palette = CommandPaletteWindow(
+            search_provider=lambda q: palette_index.search(
+                query=q,
+                feature_catalog=orchestrator.feature_catalog,
+                app_launcher=orchestrator.app_launcher,
+                notes_vault=orchestrator.notes_vault,
+                workspaces=orchestrator.workspaces,
+                clipboard_history=orchestrator.clipboard_history,
+            )
+        )
+        snip_mode = {"kind": "solve"}  # "solve" | "pin"
 
         suit_orb = SuitOrbWindow(
             initial_x=config.overlay.pill_x,
@@ -110,7 +130,7 @@ def main() -> int:
         suit_orb.set_mode(config.mode.value)
         suit_orb.set_theme(config.ui.theme)
 
-        control_center = ControlCenterWindow(config)
+        control_center = ControlCenterWindow(config, skill_registry=orchestrator.skill_registry)
         tray = VibesTrayIcon(current_mode=config.mode, pill_visible=config.overlay.enabled)
         hint_overlay = HintOverlayWindow()
         answer_card = AskScreenCard()
@@ -164,6 +184,65 @@ def main() -> int:
             lambda b: reticle_overlay.run_scanner_sweep(b or None, get_theme(orchestrator.config.ui.theme).accent)
         )
         orchestrator.persona_changed.connect(telemetry_strip.set_persona)
+        orchestrator.persona_changed.connect(
+            lambda p: liquid_island.set_persona(p, get_theme(orchestrator.config.ui.theme).accent)
+        )
+        def _start_snip_solve() -> None:
+            snip_mode["kind"] = "solve"
+            snip_overlay.start_snip()
+
+        def _start_pin_region() -> None:
+            snip_mode["kind"] = "pin"
+            snip_overlay.start_snip()
+
+        def _on_snip_captured(png_bytes: bytes) -> None:
+            if snip_mode["kind"] == "pin":
+                sticky_pins.create_pin(png_bytes)
+                liquid_island.show_island_banner("Sticky Pin", "Region pinned on top (scroll for opacity)", "#38BDF8", "📌", 2400)
+            else:
+                orchestrator.solve_snip_bytes(png_bytes)
+
+        orchestrator.snip_requested.connect(_start_snip_solve)
+        orchestrator.pin_region_requested.connect(_start_pin_region)
+        snip_overlay.snip_captured.connect(_on_snip_captured)
+        orchestrator.command_palette_requested.connect(command_palette.open_palette)
+        orchestrator.clipboard_action_chip_requested.connect(liquid_island.show_clipboard_action_chip)
+
+        def _on_palette_item(item) -> None:
+            if item.action_type == "command":
+                orchestrator.execute_text_command(item.payload)
+            elif item.action_type == "open_app":
+                orchestrator.execute_text_command(f"open {item.payload}")
+            elif item.action_type == "workspace_load":
+                orchestrator.execute_text_command(f"load workspace {item.payload}")
+            elif item.action_type in ("paste", "copy_note"):
+                import pyperclip
+
+                orchestrator.clipboard_history.pause(0.5)
+                pyperclip.copy(item.payload)
+                liquid_island.show_island_banner("Copied", item.title, "#38BDF8", "📋", 2000)
+
+        command_palette.item_activated.connect(_on_palette_item)
+
+        def _on_clip_chip_action(cmd: str) -> None:
+            if cmd.startswith("open_url:"):
+                from vibes.models import ActionStep, ActionType
+
+                url = cmd.split("open_url:", 1)[1]
+                orchestrator.action_executor.execute_step(ActionStep(type=ActionType.OPEN_URL, args={"url": url}))
+            else:
+                orchestrator.execute_text_command(cmd)
+
+        liquid_island.clipboard_chip_action_requested.connect(_on_clip_chip_action)
+        orchestrator.live_captions_toggled.connect(
+            lambda on: (
+                caption_bar.show() if on else caption_bar.hide(),
+                liquid_island.set_live_captions_active(on),
+            )
+        )
+        orchestrator.live_captions_updated.connect(caption_bar.set_lines)
+        caption_bar.summarize_requested.connect(lambda: orchestrator.summarize_live_captions(2.0, True))
+        caption_bar.closed_requested.connect(lambda: orchestrator.execute_text_command("live captions off"))
         orchestrator.tts_speaking_changed.connect(suit_orb.set_speaking)
         orchestrator.now_playing_changed.connect(pill.set_now_playing)
         orchestrator.dance_mode_changed.connect(suit_orb.set_dance_mode)
@@ -224,13 +303,77 @@ def main() -> int:
                 liquid_island.show_island_banner("Speech Policy", f"Mode: {nxt}", duration_ms=2200)
             elif key == "react":
                 orchestrator.execute_text_command("react to this screen")
+            elif key == "snip_solve":
+                liquid_island.set_expanded(False)
+                _start_snip_solve()
+            elif key == "live_captions":
+                cmd = "live captions off" if orchestrator.live_captions.is_running else "live captions on"
+                orchestrator.execute_text_command(cmd)
             elif key == "scouter":
                 orchestrator.execute_text_command("scouter on")
             elif key == "workshop":
                 cmd = "stand by" if orchestrator.hands_free.workshop_mode else "workshop mode"
                 orchestrator.execute_text_command(cmd)
+            elif key == "pin_window":
+                orchestrator.execute_text_command("toggle pin")
+            elif key == "domain":
+                orchestrator.execute_text_command("domain expansion infinite void")
             elif key == "atlas":
                 control_center.open_feature_atlas()
+
+        liquid_island.app_volume_changed.connect(
+            lambda app_n, val: orchestrator.app_mixer.set_app_volume(app_n, val)
+            if app_n and app_n != "Master"
+            else orchestrator.system_controls.set_volume(val)
+        )
+        liquid_island.app_mute_toggled.connect(
+            lambda app_n: orchestrator.app_mixer.set_app_mute(app_n, True)
+            if app_n and app_n != "Master"
+            else orchestrator.system_controls.set_mute(None)
+        )
+        def _spare_active_countdowns() -> None:
+            orchestrator.death_note.spare("")
+            if orchestrator.timer_manager.is_running:
+                orchestrator.timer_manager.cancel_timer(silent=True)
+            liquid_island.set_timer_text("")
+
+        def _collect_island_telemetry() -> dict:
+            import shutil
+
+            try:
+                import psutil
+
+                cpu = float(psutil.cpu_percent(interval=None))
+                ram = float(psutil.virtual_memory().percent)
+            except Exception:
+                cpu, ram = 0.0, 0.0
+            try:
+                disk_gb = round(shutil.disk_usage("C:\\").free / (1024 ** 3), 1)
+            except Exception:
+                disk_gb = 0.0
+            vram = orchestrator.vram_guard.peek_vram_pct()
+            timers: list[dict] = []
+            if orchestrator.timer_manager.is_running:
+                timers.append({
+                    "label": f"Timer {orchestrator.timer_manager.time_left_str()}",
+                    "cancel_cb": lambda: orchestrator.timer_manager.cancel_timer(silent=True),
+                })
+            for entry in orchestrator.death_note.list_entries():
+                timers.append({
+                    "label": f"Death Note: {entry.app_name}",
+                    "cancel_cb": lambda a=entry.app_name: orchestrator.death_note.spare(a),
+                })
+            return {
+                "cpu_pct": cpu,
+                "ram_pct": ram,
+                "vram_pct": vram,
+                "disk_free_gb": disk_gb,
+                "bridge_linked": orchestrator.companion_sync.is_connected(),
+                "active_timers": timers,
+            }
+
+        liquid_island.timer_spare_requested.connect(_spare_active_countdowns)
+        liquid_island.set_telemetry_provider(_collect_island_telemetry)
 
         def _on_island_file_drop(action_key: str, paths: list) -> None:
             if not paths:
@@ -303,8 +446,19 @@ def main() -> int:
                 ans, pill.pos() + pill.rect().center() - pill.rect().topLeft()
             )
         )
+        orchestrator.answer_card_with_ocr_requested.connect(
+            lambda ans, ocr: answer_card.show_answer(
+                ans, pill.pos() + pill.rect().center() - pill.rect().topLeft(), ocr_text=ocr
+            )
+        )
         orchestrator.answer_card_hide_requested.connect(answer_card.hide)
         answer_card.insert_requested.connect(orchestrator.insert_text_from_card)
+        answer_card.save_notes_requested.connect(
+            lambda txt: (
+                orchestrator.notes_vault.add_note(txt, tags=["snip_solve"]),
+                liquid_island.show_island_banner("Notes Vault", "Saved answer to Notes", "#22C55E", "📝", 2400),
+            )
+        )
 
         def _pill_anchor():
             return pill.pos() + pill.rect().center() - pill.rect().topLeft()
@@ -384,6 +538,9 @@ def main() -> int:
             detective_overlay.dismiss()
             detective_overlay.close()
             qr_popup.close()
+            sticky_pins.close_all()
+            command_palette.close()
+            caption_bar.close()
             swarm_dock.close()
             council_card.close()
             mind_palace.close()

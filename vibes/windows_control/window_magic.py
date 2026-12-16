@@ -1,213 +1,226 @@
-"""Window superpowers: Always-on-Top pinning, opacity, centering, and virtual desktop helpers."""
+"""Zero-dependency Win32 Window Pin-on-Top, Ghost Opacity, and 50/50 Split-Snap Magic."""
 
 from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-import re
+import logging
 import sys
-import time
 
-import psutil
+logger = logging.getLogger("vibes.windows_control.window_magic")
 
-IS_WINDOWS = sys.platform == "win32"
+_HWND_TOPMOST = -1
+_HWND_NOTOPMOST = -2
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+_GWL_EXSTYLE = -20
+_WS_EX_TOPMOST = 0x00000008
+_WS_EX_LAYERED = 0x00080000
+_LWA_ALPHA = 0x00000002
+_SPI_GETWORKAREA = 0x0030
+_SW_RESTORE = 9
 
-GWL_EXSTYLE = -20
-WS_EX_TOPMOST = 0x00000008
-WS_EX_LAYERED = 0x00080000
-
-HWND_TOPMOST = -1
-HWND_NOTOPMOST = -2
-SWP_NOMOVE = 0x0002
-SWP_NOSIZE = 0x0001
-SWP_NOACTIVATE = 0x0010
-LWA_ALPHA = 0x02
-
-MONITOR_DEFAULTTONEAREST = 0x00000002
-
-
-class MONITORINFO(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("rcMonitor", wintypes.RECT),
-        ("rcWork", wintypes.RECT),
-        ("dwFlags", wintypes.DWORD),
-    ]
+_PINNED_HWNDS: set[int] = set()
+_LAYERED_HWNDS: set[int] = set()
 
 
-def set_window_topmost(hwnd: int, topmost: bool | None = None) -> bool:
-    """Pin/unpin/toggle Always-on-Top for hwnd. Returns new topmost state."""
-    if not IS_WINDOWS or not hwnd:
-        return bool(topmost)
-    user32 = ctypes.windll.user32
-    ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-    currently_top = bool(ex_style & WS_EX_TOPMOST)
-    target = (not currently_top) if topmost is None else bool(topmost)
-    insert_after = HWND_TOPMOST if target else HWND_NOTOPMOST
-    user32.SetWindowPos(
-        hwnd,
-        insert_after,
-        0,
-        0,
-        0,
-        0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-    )
-    return target
+def clamp_opacity_pct(pct: int) -> int:
+    return max(35, min(100, int(pct)))
 
 
-def set_window_opacity(hwnd: int, percent: int) -> int:
-    """Set window opacity (clamped 25..100%) using WS_EX_LAYERED + SetLayeredWindowAttributes."""
-    pct = max(25, min(100, int(percent)))
-    if not IS_WINDOWS or not hwnd:
-        return pct
-    user32 = ctypes.windll.user32
-    ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-    if not (ex_style & WS_EX_LAYERED):
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED)
-    alpha = int(round((pct / 100.0) * 255))
-    user32.SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA)
-    return pct
+def compute_split_rects(
+    work_area: tuple[int, int, int, int],
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """Return exact 50/50 (left_rect, right_rect) as (x, y, w, h) inside work_area."""
+    left, top, right, bottom = work_area
+    total_w = max(200, right - left)
+    total_h = max(200, bottom - top)
+    half_w = total_w // 2
+    return (left, top, half_w, total_h), (left + half_w, top, total_w - half_w, total_h)
 
 
-def center_window(hwnd: int) -> bool:
-    """Resize active window to 75% of monitor work area and center it."""
-    if not IS_WINDOWS or not hwnd:
+def compute_center_rect(
+    work_area: tuple[int, int, int, int],
+    width: int = 1120,
+    height: int = 720,
+) -> tuple[int, int, int, int]:
+    left, top, right, bottom = work_area
+    wa_w = max(320, right - left)
+    wa_h = max(240, bottom - top)
+    w = min(width, int(wa_w * 0.85))
+    h = min(height, int(wa_h * 0.85))
+    x = left + (wa_w - w) // 2
+    y = top + (wa_h - h) // 2
+    return x, y, w, h
+
+
+def get_work_area() -> tuple[int, int, int, int]:
+    if sys.platform != "win32":
+        return (0, 0, 1920, 1040)
+    rect = wintypes.RECT()
+    ok = ctypes.windll.user32.SystemParametersInfoW(_SPI_GETWORKAREA, 0, ctypes.byref(rect), 0)
+    if ok:
+        return (rect.left, rect.top, rect.right, rect.bottom)
+    return (0, 0, 1920, 1040)
+
+
+def _foreground_hwnd() -> int:
+    if sys.platform != "win32":
+        return 0
+    return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+
+
+def set_window_topmost(hwnd: int | None = None, topmost: bool | None = None) -> bool:
+    """Pin/unpin/toggle HWND_TOPMOST on target or foreground window; returns new pinned state."""
+    if sys.platform != "win32":
+        return False
+    target = int(hwnd or _foreground_hwnd())
+    if not target:
         return False
     user32 = ctypes.windll.user32
-    hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-    mi = MONITORINFO()
-    mi.cbSize = ctypes.sizeof(MONITORINFO)
-    if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+    ex_style = user32.GetWindowLongW(target, _GWL_EXSTYLE)
+    currently_pinned = bool(ex_style & _WS_EX_TOPMOST) or (target in _PINNED_HWNDS)
+    want_pin = (not currently_pinned) if topmost is None else bool(topmost)
+    insert_after = _HWND_TOPMOST if want_pin else _HWND_NOTOPMOST
+    user32.SetWindowPos(target, insert_after, 0, 0, 0, 0, _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
+    if want_pin:
+        _PINNED_HWNDS.add(target)
+    else:
+        _PINNED_HWNDS.discard(target)
+    return want_pin
+
+
+def pin_window(hwnd: int | None = None, pin: bool | None = None) -> tuple[bool, str]:
+    pinned = set_window_topmost(hwnd=hwnd, topmost=pin)
+    if sys.platform != "win32":
+        return False, "Window pinning is only supported on Windows."
+    return True, ("Pinned window on top." if pinned else "Unpinned window.")
+
+
+def set_window_opacity(hwnd: int | None, percent: int) -> int:
+    """Set Ghost Opacity (clamped 35%-100%) on target or foreground window; returns clamped pct."""
+    clamped = clamp_opacity_pct(percent)
+    if sys.platform != "win32":
+        return clamped
+    target = int(hwnd or _foreground_hwnd())
+    if not target:
+        return clamped
+    user32 = ctypes.windll.user32
+    ex_style = user32.GetWindowLongW(target, _GWL_EXSTYLE)
+    if not (ex_style & _WS_EX_LAYERED):
+        user32.SetWindowLongW(target, _GWL_EXSTYLE, ex_style | _WS_EX_LAYERED)
+    alpha = int(round((clamped / 100.0) * 255))
+    user32.SetLayeredWindowAttributes(target, 0, alpha, _LWA_ALPHA)
+    if clamped < 100:
+        _LAYERED_HWNDS.add(target)
+    else:
+        _LAYERED_HWNDS.discard(target)
+    return clamped
+
+
+def set_ghost_opacity(pct: int, hwnd: int | None = None) -> tuple[bool, str]:
+    clamped = set_window_opacity(hwnd, pct)
+    if sys.platform != "win32":
+        return False, "Window opacity is only supported on Windows."
+    return True, f"Window opacity set to {clamped}%."
+
+
+def restore_all_opacity() -> int:
+    """Restore any Ghost Opacity windows back to 100% on shutdown."""
+    if sys.platform != "win32" or not _LAYERED_HWNDS:
+        return 0
+    user32 = ctypes.windll.user32
+    restored = 0
+    for target in list(_LAYERED_HWNDS):
+        try:
+            user32.SetLayeredWindowAttributes(target, 0, 255, _LWA_ALPHA)
+            restored += 1
+        except Exception:
+            pass
+    _LAYERED_HWNDS.clear()
+    return restored
+
+
+def center_window(hwnd: int | None = None) -> bool:
+    if sys.platform != "win32":
         return False
-    work = mi.rcWork
-    ww = work.right - work.left
-    wh = work.bottom - work.top
-    new_w = int(ww * 0.75)
-    new_h = int(wh * 0.75)
-    new_x = work.left + (ww - new_w) // 2
-    new_y = work.top + (wh - new_h) // 2
-    user32.ShowWindow(hwnd, 9)  # SW_RESTORE if maximized
-    return bool(user32.SetWindowPos(hwnd, 0, new_x, new_y, new_w, new_h, SWP_NOACTIVATE))
+    target = int(hwnd or _foreground_hwnd())
+    if not target:
+        return False
+    x, y, w, h = compute_center_rect(get_work_area())
+    user32 = ctypes.windll.user32
+    user32.ShowWindow(target, _SW_RESTORE)
+    return bool(user32.MoveWindow(target, x, y, w, h, True))
 
 
-_SPLIT_RE = re.compile(
-    r"^(?:split\s+)?(?P<left>.+?)\s+left(?:\s+and|\s*,|\s+)\s*(?P<right>.+?)\s+right$",
-    re.IGNORECASE,
-)
+def snap_window(side: str, hwnd: int | None = None) -> tuple[bool, str]:
+    """Snap target/foreground window to 'left', 'right', or 'center' respecting taskbar."""
+    if sys.platform != "win32":
+        return False, "Window snapping is only supported on Windows."
+    target = int(hwnd or _foreground_hwnd())
+    if not target:
+        return False, "No active window to snap."
+    wa = get_work_area()
+    left_r, right_r = compute_split_rects(wa)
+    key = (side or "").strip().lower()
+    if key == "left":
+        x, y, w, h = left_r
+    elif key == "right":
+        x, y, w, h = right_r
+    else:
+        x, y, w, h = compute_center_rect(wa)
+    user32 = ctypes.windll.user32
+    user32.ShowWindow(target, _SW_RESTORE)
+    ok = bool(user32.MoveWindow(target, x, y, w, h, True))
+    return ok, f"Snapped window to {key or 'center'}."
+
+
+def split_windows(left_query: str, right_query: str) -> tuple[bool, str]:
+    """Find windows matching left_query and right_query and snap them 50/50 left and right."""
+    try:
+        from vibes.windows_control.window_ops import find_matching_windows
+    except Exception:
+        return False, "Window lookup unavailable."
+    m1 = find_matching_windows(left_query)
+    m2 = find_matching_windows(right_query)
+    if not m1 or not m2:
+        return False, f"Could not find both '{left_query}' and '{right_query}' windows."
+    ok1, _ = snap_window("left", hwnd=m1[0].hwnd)
+    ok2, _ = snap_window("right", hwnd=m2[0].hwnd)
+    return (ok1 and ok2), f"Split screen: {left_query} left, {right_query} right."
+
+
+split_screen_apps = split_windows
+
+
+def tile_top_windows() -> int:
+    """Tile the top 2 visible windows side-by-side."""
+    try:
+        from vibes.windows_control.window_ops import list_visible_windows
+    except Exception:
+        return 0
+    wins = [w for w in list_visible_windows() if w.title]
+    if len(wins) < 2:
+        return 0
+    snap_window("left", hwnd=wins[0].hwnd)
+    snap_window("right", hwnd=wins[1].hwnd)
+    return 2
 
 
 def parse_split_command(text: str) -> tuple[str, str] | None:
-    """Parse 'split <app1> left and <app2> right' or '<app1> left, <app2> right'."""
-    m = _SPLIT_RE.match((text or "").strip())
-    if not m:
-        return None
-    left = m.group("left").strip(" ,.")
-    right = m.group("right").strip(" ,.")
-    if left and right:
-        return left, right
+    """Parse 'split screen A and B', 'split A left and B right', or 'A left, B right'."""
+    import re
+
+    norm = (text or "").strip().lower()
+    for pat in (
+        r"^split\s+(.+?)\s+left\s*(?:,|and)\s*(.+?)\s+right$",
+        r"^(.+?)\s+left\s*(?:,|and)\s*(.+?)\s+right$",
+        r"^split\s+(?:screen\s+)?(.+?)\s+(?:and|with)\s+(.+)$",
+    ):
+        m = re.match(pat, norm)
+        if m:
+            a, b = m.group(1).strip(), m.group(2).strip()
+            if a and b:
+                return (a, b)
     return None
-
-
-def _enum_visible_windows() -> list[tuple[int, str, str]]:
-    """Return list of (hwnd, title, process_name) for visible top-level windows."""
-    if not IS_WINDOWS:
-        return []
-    user32 = ctypes.windll.user32
-    results: list[tuple[int, str, str]] = []
-    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
-    def _cb(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
-            return True
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return True
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        title = buf.value.strip()
-        if not title or title in {"Program Manager", "Settings"}:
-            return True
-        pid = ctypes.c_ulong()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        pname = ""
-        try:
-            pname = psutil.Process(pid.value).name().lower()
-        except Exception:
-            pass
-        results.append((int(hwnd), title, pname))
-        return True
-
-    user32.EnumWindows(WNDENUMPROC(_cb), 0)
-    return results
-
-
-def find_window_by_app_name(app_name: str) -> int | None:
-    q = (app_name or "").strip().lower()
-    if not q:
-        return None
-    aliases = {
-        "vs code": "code",
-        "vscode": "code",
-        "edge": "msedge",
-        "microsoft edge": "msedge",
-        "terminal": "windowsterminal",
-    }
-    norm_q = aliases.get(q, q)
-    for hwnd, title, pname in _enum_visible_windows():
-        if norm_q in pname or q in title.lower():
-            return hwnd
-    return None
-
-
-def snap_window_half(hwnd: int, side: str) -> bool:
-    """Snap hwnd to the left 50% or right 50% of its monitor work area."""
-    if not IS_WINDOWS or not hwnd:
-        return False
-    user32 = ctypes.windll.user32
-    hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-    mi = MONITORINFO()
-    mi.cbSize = ctypes.sizeof(MONITORINFO)
-    if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
-        return False
-    work = mi.rcWork
-    ww = work.right - work.left
-    wh = work.bottom - work.top
-    half_w = ww // 2
-    x = work.left if side == "left" else (work.left + half_w)
-    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    return bool(user32.SetWindowPos(hwnd, 0, x, work.top, half_w, wh, SWP_NOACTIVATE))
-
-
-def split_windows(app_left: str, app_right: str, app_launcher=None) -> tuple[bool, str]:
-    """Find (or launch) two apps and snap them left 50% / right 50%."""
-    hwnd_l = find_window_by_app_name(app_left)
-    if not hwnd_l and app_launcher is not None:
-        app_launcher.launch(app_left)
-        time.sleep(0.9)
-        hwnd_l = find_window_by_app_name(app_left)
-
-    hwnd_r = find_window_by_app_name(app_right)
-    if not hwnd_r and app_launcher is not None:
-        app_launcher.launch(app_right)
-        time.sleep(0.9)
-        hwnd_r = find_window_by_app_name(app_right)
-
-    if not hwnd_l or not hwnd_r:
-        missing = app_left if not hwnd_l else app_right
-        return False, f"Couldn't find window for {missing}."
-
-    snap_window_half(hwnd_l, "left")
-    snap_window_half(hwnd_r, "right")
-    return True, f"Split {app_left} left and {app_right} right."
-
-
-def tile_top_windows() -> tuple[bool, str]:
-    """Arrange top 2 active non-minimized desktop windows side-by-side."""
-    wins = [w for w in _enum_visible_windows() if "vibes" not in w[1].lower()]
-    if len(wins) < 2:
-        return False, "Need at least two open windows to tile."
-    snap_window_half(wins[0][0], "left")
-    snap_window_half(wins[1][0], "right")
-    return True, f"Tiled {wins[0][1][:24]} and {wins[1][1][:24]} side-by-side."
-
